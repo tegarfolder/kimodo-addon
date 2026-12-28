@@ -1,0 +1,156 @@
+1
+00:00:06,499 --> 00:00:08,529
+Edit > Preferences > Get Extensions
+
+2
+00:00:08,529 --> 00:00:11,139
+Open the arrow menu, choose Install from Disk
+
+3
+00:00:11,139 --> 00:00:13,039
+Click Install from Disk...
+
+4
+00:00:13,039 --> 00:00:15,707
+Pick kimodo_text_to_animation-1.2.0.zip. Done!
+
+5
+00:00:25,007 --> 00:00:27,207
+Press N and open the Kimodo tab
+
+6
+00:00:27,207 --> 00:00:29,107
+Click Spawn Kimodo Rig
+
+7
+00:00:29,107 --> 00:00:32,308
+You get a skeleton with a body mesh
+
+8
+00:00:34,108 --> 00:00:38,088
+Describe the motion in plain words
+
+9
+00:00:38,088 --> 00:00:39,988
+Click Generate Animation
+
+10
+00:00:39,988 --> 00:00:43,308
+Kimodo generates it on your GPU (about 9 s, sped up here)
+
+11
+00:00:43,308 --> 00:00:46,883
+The clip lands in the NLA, named after your prompt
+
+12
+00:00:46,883 --> 00:00:51,383
+Play it
+
+13
+00:00:53,183 --> 00:00:57,845
+Now chain another action: just type the next prompt
+
+14
+00:00:57,845 --> 00:00:59,933
+Set the length in seconds (up to 10)
+
+15
+00:00:59,933 --> 00:01:05,806
+Continue Motion keeps it seamless
+
+16
+00:01:05,806 --> 00:01:12,847
+It starts from the last pose, right after the first strip
+
+17
+00:01:14,647 --> 00:01:17,663
+Want control over where they go? Turn on Follow Path
+
+18
+00:01:17,663 --> 00:01:21,159
+New adds a curve at the character's feet
+
+19
+00:01:21,159 --> 00:01:28,180
+Tab to edit. G then Shift+Z moves a point along the floor
+
+20
+00:01:28,180 --> 00:01:37,709
+The panel shows the speed: match it to your prompt
+
+21
+00:01:37,709 --> 00:01:39,739
+Home fits the whole timeline
+
+22
+00:01:39,739 --> 00:01:43,539
+The character follows your curve
+
+23
+00:01:45,339 --> 00:01:48,819
+Pose keyframe: move the playhead to where the pose should be
+
+24
+00:01:48,819 --> 00:01:50,719
+Click Pose
+
+25
+00:01:50,719 --> 00:01:56,830
+Shape the ghost: click the ring on a hand, press G, move it
+
+26
+00:01:56,830 --> 00:02:04,932
+Describe the same motion, then generate
+
+27
+00:02:04,932 --> 00:02:10,996
+The motion hits your pose exactly at that frame
+
+28
+00:02:12,796 --> 00:02:15,163
+Remove a used target with the X
+
+29
+00:02:15,163 --> 00:02:17,976
+Hand/Foot: only the limbs you pick have to match
+
+30
+00:02:17,976 --> 00:02:20,426
+Pick the right foot (Shift-click for more)
+
+31
+00:02:20,426 --> 00:02:23,616
+Click the box on the foot, press G, move it into a kick
+
+32
+00:02:23,616 --> 00:02:32,251
+Describe it and generate
+
+33
+00:02:32,251 --> 00:02:38,214
+Kick, right on target
+
+34
+00:02:38,214 --> 00:02:42,214
+A person walks forward confidently
+
+35
+00:02:42,214 --> 00:02:45,214
+A person jumps high into the air
+
+36
+00:02:45,214 --> 00:02:48,214
+A person jogs forward  (on a path)
+
+37
+00:02:48,214 --> 00:02:51,214
+A person slows down and stands still
+
+38
+00:02:51,214 --> 00:02:54,214
+A person reaches up with both arms  (pose keyframe)
+
+39
+00:02:54,214 --> 00:02:57,214
+A person kicks forward with the right foot  (foot target)
+

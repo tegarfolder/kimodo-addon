@@ -1,0 +1,13 @@
+# Downloaded models and the Python environment (many GB; setup_windows.bat and download_models.bat make them)
+server/models/
+server/.venv/
+
+__pycache__/
+*.pyc
+
+# Large video, kept out of the history
+tutorial/*.mp4
+
+# Blender backups, local secrets
+*.blend1
+.env

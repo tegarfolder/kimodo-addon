@@ -1,0 +1,984 @@
+=====================================================================================
+ KIMODO TEXT TO ANIMATION  -  ALGORITHM IN PSEUDOCODE
+ Blender add-on (kimodo_anim/, v0.4.0)  +  motion server (server/, v1.2.0)
+=====================================================================================
+
+CONTENTS
+  0. Overview, data flow, coordinate systems
+  PART A  BLENDER ADD-ON
+    A1  State and settings
+    A2  HTTP client and background job
+    A3  BVH reader and forward kinematics
+    A4  Spawn rig (armature from BVH) and body mesh
+    A5  BVH -> Blender Action (retarget math)
+    A6  NLA placement
+    A7  Clip timing, start frame, continuation lookup
+    A8  Follow Path (curve -> point list)
+    A9  Pose / hand-foot targets (ghosts, handles, payload)
+    A10 Stand Up helper
+    A11 Generate operator, polling, applying the result
+    A12 Small operators (check server, add strip, reuse prompt, cancel)
+  PART B  MOTION SERVER
+    B1  Start-up and model files
+    B2  HTTP layer and App (engine registry, lock)
+    B3  Request validation
+    B4  Path planning
+    B5  Target handling
+    B6  Tail (continuation data)
+    B7  KimodoEngine.generate  (the core algorithm)
+    B8  Rest skeleton, BVH export, body mesh
+    B9  MockEngine (procedural, no GPU)
+  PART C  END-TO-END SEQUENCE OF ONE "GENERATE" CLICK
+
+
+-------------------------------------------------------------------------------------
+0. OVERVIEW
+-------------------------------------------------------------------------------------
+
+  Blender (add-on)                               Server (Python, NVIDIA GPU)
+  ----------------                               ---------------------------
+  Spawn Rig    -- GET  /rig?model=&body= ------>  rest skeleton as BVH (+ skinned mesh)
+  Generate     -- POST /generate {prompt,...} ->  Kimodo diffusion model
+               <------ {bvh, tail, reports} ----  BVH text + last frames ("tail")
+  BVH -> Action named after the prompt -> NLA strip on track "Kimodo"
+  Next prompt sends the previous strip's "tail" so the new clip continues from it.
+
+  COORDINATES
+    Kimodo / BVH : Y up, character faces +Z, +X = character's left, meters
+    Blender      : Z up, character faces -Y
+    AXIS_BVH_TO_BLENDER  C = [[1,0,0],[0,0,-1],[0,1,0]]      (x,y,z) -> (x,-z,y)
+    Ground plane : Kimodo (x, z)  <->  rig space (x, -y)
+    Heading angle: 0 = facing +Z, positive turns toward +X; stored as (cos, sin)
+
+
+=====================================================================================
+ PART A  -  BLENDER ADD-ON
+=====================================================================================
+
+-------------------------------------------------------------------------------------
+A1. STATE AND SETTINGS
+-------------------------------------------------------------------------------------
+
+GLOBAL STATE
+    job      <- None     // the running GenerationJob, at most one
+    server   <- None     // last /health answer
+    message, level       // status line in the panel
+
+SCENE SETTINGS (scene.kimodo)
+    rig, family ('soma' | 'smplx'), with_body
+    prompt, duration (0.5..10 s), seed (-1 = random)
+    placement ('APPEND' after last strip | 'PLAYHEAD')
+    continue_motion
+    use_path, path (curve), path_face
+    steps (diffusion steps, default 100), cfg_text, cfg_constraint (default 2, 2)
+    post_process (foot clean-up), transition_frames (default 5)
+
+PER-OBJECT TARGET DATA (object.kimodo_target, used on ghost armatures)
+    rig, frame, kind ('POSE' | 'LIMBS'), limbs (set of LeftHand/RightHand/LeftFoot/RightFoot), hidden
+
+PREFERENCES
+    server_url (default http://127.0.0.1:8765), api_key, request_timeout (900 s), extend_scene_range
+
+
+-------------------------------------------------------------------------------------
+A2. HTTP CLIENT AND BACKGROUND JOB
+-------------------------------------------------------------------------------------
+
+FUNCTION request(base_url, path, payload=None, timeout, api_key):
+    url <- base_url + path
+    headers <- {Accept: json}; IF payload: body <- JSON(payload), method POST ELSE GET
+    IF api_key: headers["X-Kimodo-Key"] <- api_key
+    opener <- (url is localhost/127.0.0.1/::1) ? opener WITHOUT system proxy : default opener
+    TRY response <- opener.open(url, timeout)
+    ON HTTP error     -> raise ServerError("Server error <code>: <error field>")
+    ON connection err -> raise ServerError("Cannot reach the Kimodo server ... Is it running?")
+    ON timeout        -> raise ServerError("did not answer within N s")
+    result <- parse JSON (else ServerError "not JSON")
+    IF NOT result.ok: raise ServerError(result.error)
+    RETURN result
+
+health(url)          = request(url, "/health", timeout 5)
+get_rig(url, fam, b) = request(url, "/rig?model=fam&body=0|1", timeout 120)
+generate(url, p)     = request(url, "/generate", p, timeout 900)
+
+CLASS GenerationJob(url, payload, meta):
+    start(): spawn daemon thread running:
+                TRY result <- generate(url, payload)  EXCEPT e: error <- str(e)
+                FINALLY done <- True
+    fields: result, error, done, cancelled, started, elapsed
+
+FUNCTION check_url(prefs):
+    url must start with http:// or https://
+    IF url is not local AND Blender "online access" is off: error
+
+
+-------------------------------------------------------------------------------------
+A3. BVH READER AND FORWARD KINEMATICS   (bvh.py, numpy only)
+-------------------------------------------------------------------------------------
+
+FUNCTION parse_bvh(text):
+    tokens <- split text on whitespace
+    expect "HIERARCHY", "ROOT"
+    RECURSIVE parse_joint(parent):
+        joint <- {name, parent, offset=0, channels=[], end_site=None, children=[]}
+        append to joints; register as child of parent
+        expect "{"
+        LOOP over tokens:
+            "OFFSET"   -> joint.offset <- 3 floats
+            "CHANNELS" -> n, then n channel names (only X/Y/Z position/rotation allowed)
+                          joint.chan_index <- running channel count; count += n
+            "JOINT"    -> parse_joint(this joint)
+            "End Site" -> joint.end_site <- OFFSET 3 floats
+            "}"        -> return
+    reject a second ROOT
+    expect "MOTION", "Frames:" N, "Frame Time:" dt
+    frames <- next N * num_channels numbers reshaped (N, num_channels)
+    RETURN BVH(joints, frames, dt)        // fps = 1/dt
+
+FUNCTION rest_positions(bvh):
+    pos[root] <- offset; pos[j] <- pos[parent] + offset[j]
+
+FUNCTION evaluate(bvh) -> grot (T,J,3,3), gpos (T,J,3):
+    FOR each joint j in file order (parents come first):
+        rot <- I; trans <- offset[j]         (per frame)
+        FOR each channel k in listed order:
+            "?rotation": rot <- rot @ AxisRotation(axis, radians(value))   // "Z Y X" => Rz@Ry@Rx
+            "?position": trans[axis] <- value                              // absolute local position
+        IF root: grot <- rot; gpos <- trans
+        ELSE:    grot <- grot[p] @ rot; gpos <- gpos[p] + grot[p] @ trans
+
+FUNCTION matrices_to_quaternions(M): standard branch-free conversion choosing the largest
+    of (1+m00+m11+m22, 1+m00-m11-m22, 1-m00+m11-m22, 1-m00-m11+m22), then normalize.
+
+FUNCTION make_quaternions_continuous(q[T]):
+    flip the sign of q[t] whenever dot(q[t], q[t-1]) < 0 (cumulative), so curves don't jump.
+
+
+-------------------------------------------------------------------------------------
+A4. SPAWN RIG AND BODY MESH
+-------------------------------------------------------------------------------------
+
+OPERATOR SpawnRig:
+    info <- get_rig(url, settings.family, settings.with_body)
+    IF family == smplx AND info.family != smplx: error "server has no SMPL-X"
+    bvh <- parse_bvh(info.bvh)
+    switch to Object Mode
+    scale <- auto_scale(bvh)              // skeleton taller than 10 units => centimeters => 0.01, else 1
+    rig <- build_rig(bvh, scale, location = 3D cursor)
+    reset_pose(rig)                       // all pose bones to identity
+    store on rig: kimodo_skeleton, kimodo_fps, kimodo_engine, kimodo_family
+    settings.rig <- rig
+    IF with_body: add_body(rig, info)    // warning (not failure) if the server sends body_error
+
+FUNCTION build_rig(bvh, scale, location):
+    heads <- (rest_positions * scale) mapped by C to Blender axes
+    tails, connect <- bone_tails(bvh, heads)
+    create armature object at location, show in front, make it active/selected
+    EDIT MODE:
+        FOR each joint i:
+            bone.head <- heads[i]; bone.tail <- tails[i] (or head + 5 cm up if degenerate)
+            roll <- 0
+            parent <- bone of joint.parent
+            use_connect <- connect[i] AND parent.tail == head
+    OBJECT MODE:
+        all pose bones rotation_mode <- QUATERNION
+        color left bones / right bones differently
+    flag rig: kimodo_rig = True, kimodo_scale, kimodo_joint_count
+
+FUNCTION bone_tails(bvh, heads):
+    FOR each joint i:
+        hint <- direction from parent head to this head (or +Z for the root)
+        IF all children have position channels (wrapper "Root" above "Hips"):
+            tail <- head + 25 cm forward on the ground; CONTINUE
+        candidates <- children with distinct head positions
+        IF candidates:
+            best <- child whose direction best continues `hint` (max dot product)
+            tail <- heads[best]
+            connect[best] <- (best has no position channels)   // connected bones ignore location keys
+        ELSE IF end_site exists: tail <- head + C @ end_site * scale
+        ELSE: tail <- head + hint * max(0.5 * incoming length, 3 cm)
+
+FUNCTION build_body(rig, data):                   // data = /rig "body" part, base64 arrays
+    decode vertices (V,3) float32 -> apply C; faces (F,3) int32;
+           weight_vertex, weight_joint (int32), weight_value (float32); joints (names)
+    validate sizes and index ranges; every used joint must exist as a bone
+    build mesh with vertices, triangle loops, smooth shading, gray material "Kimodo Body"
+    link mesh object into rig's collections
+    sort weights by joint; FOR each joint: create vertex group, add (vertex, weight) pairs
+    parent mesh to rig, add Armature modifier -> rig, flag kimodo_body = True
+
+OPERATOR AddBody (rig without body):
+    info <- get_rig(url, rig_family(rig), body=True)
+    IF info.skeleton != rig.kimodo_skeleton: error "another skeleton"
+    build_body(rig, info.body)
+
+FUNCTION rig_family(rig): rig.kimodo_family, or guess "mock"/"smplx"/"soma" from kimodo_skeleton
+
+
+-------------------------------------------------------------------------------------
+A5. BVH -> BLENDER ACTION   (motion.py)
+-------------------------------------------------------------------------------------
+
+THEORY
+    For every joint the BVH gives a world motion D = posed_transform * rest_transform^-1.
+    With B = bone's rest matrix (armature space) and Dp = motion of the nearest
+    driven parent bone, the pose-bone basis that reproduces the BVH exactly is
+            basis = B^-1 * Dp^-1 * D * B
+    This works whatever the bone rolls of the rig are.
+
+FUNCTION compute_bone_curves(rig, bvh, scale):
+    grot, gpos <- evaluate(bvh); rest <- rest_positions(bvh)
+    // world motion of each joint in Blender space
+    d_rot[t,j]   <- C @ grot[t,j] @ C^T
+    d_trans[t,j] <- scale * C @ (gpos[t,j] - grot[t,j] @ rest[j])
+    matched <- rig bones whose names exist in the BVH  (none -> error "spawn a new rig")
+    missing <- BVH joints with no bone
+    FOR bone in matched:
+        j <- joint index; parent <- nearest ancestor bone that is also a BVH joint
+        IF no parent: rel_r, rel_t <- d_rot[:,j], d_trans[:,j]
+        ELSE:         rel_r <- d_rot[p]^T @ d_rot[j]
+                      rel_t <- d_rot[p]^T @ (d_trans[j] - d_trans[p])
+        (B_r, B_t) <- bone.matrix_local
+        basis_r <- B_r^T @ rel_r @ B_r
+        basis_t <- B_r^T @ (rel_r @ B_t + rel_t - B_t)
+        quats <- make_quaternions_continuous(matrices_to_quaternions(basis_r))
+        keep_loc <- (no parent) OR joint has position channels OR |basis_t| > 0.1 mm
+        curves[bone] <- (quats, keep_loc ? basis_t : None)
+    RETURN curves, missing, T
+
+FUNCTION build_action(rig, bvh, name, scale, frame_start=1, scene_fps):
+    curves, missing, T <- compute_bone_curves(...)
+    step <- scene_fps / bvh.fps                    // e.g. 24/30 -> clip is time-rescaled
+    frames[t] <- frame_start + t * step
+    action <- new Action(name); on Blender 4.4+ create slot "Kimodo" and its channel bag
+    FOR bone, (quats, locs):
+        write 4 F-curves pose.bones[bone].rotation_quaternion[0..3] with keys (frames, quats)
+        IF locs: write 3 F-curves pose.bones[bone].location[0..2]
+    set rotation_mode QUATERNION on those pose bones
+    RETURN action, slot, {frames: T, missing, frame_end}
+
+
+-------------------------------------------------------------------------------------
+A6. NLA PLACEMENT   (nla.py)
+-------------------------------------------------------------------------------------
+
+FUNCTION all_strips(rig): every (track, strip) of rig.animation_data
+FUNCTION last_strip_end(rig): max strip.frame_end, or None
+FUNCTION previous_strip(rig, start): strip with the largest frame_end <= start + 1
+FUNCTION append_frame(rig, scene, step):
+    IF no strips: RETURN scene.frame_start
+    RETURN ceil(last_end + step)          // one source frame after the last strip
+
+FUNCTION push_action(rig, action, slot, start_frame, name):
+    start <- round(start_frame)
+    FOR each unlocked track named "Kimodo*":
+        TRY strip <- track.strips.new(name, start, action); BREAK   // fails if it overlaps
+    IF none fit: create new track "Kimodo" on top; add strip there
+    strip.action_slot <- slot (Blender 4.4+)
+    strip.blend_type <- REPLACE; extrapolation <- HOLD_FORWARD
+    in that track (sorted by start): first strip HOLD, all others HOLD_FORWARD
+    RETURN track, strip
+
+
+-------------------------------------------------------------------------------------
+A7. CLIP TIMING, START FRAME, CONTINUATION LOOKUP
+-------------------------------------------------------------------------------------
+
+FUNCTION clip_timing(scene):
+    fps <- rig.kimodo_fps (default 30)
+    step  <- scene_fps / fps                                   // scene frames per motion frame
+    count <- max(2, round(min(duration, 10) * fps))           // motion frames in the next clip
+    RETURN step, count
+
+FUNCTION next_start(scene):
+    IF placement == APPEND: RETURN append_frame(rig, scene, step)
+    ELSE RETURN scene.frame_current
+
+FUNCTION next_clip(scene):
+    start <- next_start(scene)
+    IF continue_motion: (tail, name) <- previous_tail(rig, start) ELSE (None, "")
+    RETURN start, tail, name
+
+FUNCTION previous_tail(rig, start):
+    prev <- previous_strip(rig, start)
+    IF prev AND prev.action has "_kimodo_tail": RETURN json(prev.action["_kimodo_tail"]), prev.name
+    RETURN None, ""
+
+FUNCTION start_height(rig, start):           // cached on the raw JSON string
+    hips height = tail.posed_joints[last frame, joint 0, y]
+
+FUNCTION character_start(rig, tail):          // world position + facing where the next clip begins
+    pos <- (0,0,0); fwd <- (0,-1,0)
+    IF tail: (x,_,z) <- last smooth_root_pos; (c,s) <- last heading
+             pos <- (x, -z, 0); fwd <- (s, -c, 0)
+    RETURN rig.matrix_world @ pos, normalized(rig rotation @ fwd)
+
+
+-------------------------------------------------------------------------------------
+A8. FOLLOW PATH   (path.py)
+-------------------------------------------------------------------------------------
+
+FUNCTION curve_points(curve_obj):             // world points along the first spline
+    copy curve data; delete all splines but the first
+    remove bevel/extrude/offset; resolution >= 24
+    convert a temporary object to mesh, read vertex coordinates, delete temporaries
+    IF cyclic: append first point at the end
+    need >= 2 points; RETURN points transformed by curve's world matrix
+
+FUNCTION point_at(curve, fraction):           // position + direction at a fraction of the length
+    flatten points to z = 0; cumulative arc length s
+    find segment containing fraction * total; linear interpolation
+
+FUNCTION approx_length(curve) = first spline calc_length * median scale   (cheap, for panels)
+FUNCTION pace(speed): <0.3 very slow, <1.8 walk, <3 jog, <7 run, else "too fast"
+
+FUNCTION path_payload(rig, curve, face):
+    pts <- curve_points(curve) in rig's local space
+    IF > 4000 points: subsample evenly to 4000
+    RETURN {points: [[x, -y] for each point], face}     // to Kimodo ground (x, z)
+
+OPERATOR NewPath:
+    (_, tail, _) <- next_clip(scene)
+    start, forward <- character_start(rig, tail)
+    length <- 1.2 m/s * duration
+    create 2D Bezier curve with 3 AUTO-handle points: 0, length/2, length along forward
+    lock z location and x/y rotation; select it
+    settings.path <- curve; use_path <- True
+
+
+-------------------------------------------------------------------------------------
+A9. POSE / HAND-FOOT TARGETS   (targets.py)
+-------------------------------------------------------------------------------------
+
+CONCEPT
+    A target is a "ghost": a second armature object that SHARES the rig's armature data,
+    posed with constraints driven by handle objects. It sits in collection "Kimodo Targets"
+    and stores {rig, frame, kind, limbs}. POSE = whole body; LIMBS = only chosen hands/feet
+    (+ hips position and facing, which Kimodo always needs).
+
+    Part -> bone names (SOMA / SMPL-X):
+      Hips: Hips/pelvis, Chest: Chest/spine3, Head: Head/head,
+      LeftHand: LeftHand/left_wrist, RightHand..., LeftFoot: LeftFoot/left_ankle, RightFoot...
+    Limits: MAX_TARGETS = 20 per clip, one per frame.
+    On floor: hips height < 0.4 * rest hips height.
+
+OPERATOR AddTarget(kind):
+    start <- next_start; step, count <- clip_timing
+    frame <- current frame
+    IF placement == PLAYHEAD OR frame not inside next clip:
+        frame <- floor(start + (count-1) * step)          // the clip's last frame
+    ghost <- create(rig, kind, limbs={RightHand}, frame)
+    IF use_path AND path:
+        spot, dir <- point_at(path, (frame - start) / ((count-1) * step))
+        place(ghost, spot, path_face ? dir : None)
+    select the ghost (or its first active limb handle)
+
+FUNCTION create(rig, kind, limbs, frame, pose=None):
+    evaluate depsgraph; basis <- pose OR current evaluated matrix_basis of every rig bone
+    ghost <- new armature object using rig.data, same world matrix, in "Kimodo Targets"
+    set every ghost pose bone matrix_basis <- basis[bone]
+    ghost.kimodo_target <- {rig, kind, limbs, frame}
+    IF rig has body: add a body copy parented to ghost with Armature modifier -> ghost,
+                     see-through material (orange POSE / blue LIMBS), not selectable
+    add_handles(ghost); show_handles(ghost)
+    RETURN ghost
+
+FUNCTION add_handles(ghost):          // nothing may change the pose: each handle starts on its bone
+    whole <- (kind == POSE)
+    start[bone] <- current pose matrix of each bone
+    Hips handle (yellow belt) at hips; hips bone COPY_TRANSFORMS <- hips handle
+    IF whole:
+        bend_spine(Chest over Hips); bend_spine(Head over Chest)
+    FOR each limb (hands, feet) with elbow/knee:
+        handle (ball for hands, box for feet) at the limb bone
+        pole <- whole ? bend_handle(...) : None
+        lower bone (forearm/shin): IK constraint -> handle, chain 2, no stretch, pole if any
+        limb bone: COPY_ROTATION <- handle
+
+FUNCTION bend_spine(part, bone, below):
+    chain <- bones from just above `below` up to `bone`
+    base   <- invisible holder at `below` bone, parented to that bone
+    handle <- belt at bone + ring offset, parented to base
+    lean   <- holder at the chain's foot, pointing toward handle (DAMPED_TRACK Y -> handle)
+    turned <- holder at handle position, child of lean, COPY_ROTATION (LOCAL) from handle
+    FOR i, chain bone:
+        goal <- holder at the bone's start matrix, child of turned
+        bone COPY_ROTATION <- goal with influence 1 / (len(chain) - i)
+            // each bone takes an equal share of what is left -> even curve
+
+FUNCTION bend_handle(upper, lower, end, limb_handle):          // elbow/knee pole ball
+    a, joint, b <- positions of upper, lower (elbow/knee), end (hand/foot)
+    line <- normalize(b - a); out <- component of (joint - a) perpendicular to line
+    IF limb is straight (|out| < 5 mm):
+        out <- rest-pose front for knees (-Y) or back for elbows (+Y), made perpendicular
+    holder <- at a, axes (line x out, line, out), parented to upper's parent bone,
+              DAMPED_TRACK Y -> limb handle   (keeps the elbow/knee on its natural side)
+    ball   <- green sphere at joint + out * 20 cm, child of holder, rotation locked
+    IF straight: pre-bend upper +0.1 rad and lower -0.1 rad so IK knows which way to bend
+    pole_angle <- angle that makes Blender's IK point the mix of upper's x/z axes at the ball:
+        angle <- atan2(-line·(out × x), line·(out × z)); add pi if it points away
+        wrap to [-pi, pi]
+    RETURN ball, pole_angle
+
+FUNCTION attach(ghost, obj, matrix, parent):      // parent = bone name | object | ghost
+    set parent; set world matrix <- ghost.world @ matrix
+    fold the transform into matrix_parent_inverse; reset own transform to identity
+        // so Alt+G / Alt+R puts a handle back where it began
+
+FUNCTION show_handles(ghost):
+    hide handle if ghost hidden OR (LIMBS and limb not chosen)
+
+FUNCTION place(ghost, position, direction=None):  // move ghost over a ground spot, optionally turn
+    at <- current world hips position
+    IF direction: turn <- Z-rotation from current hips facing to direction (both on the ground)
+    ghost.world <- Translate(goal) @ turn @ Translate(-pivot at hips on ground) @ ghost.world
+
+FUNCTION clip_index(frame, start, step) = round((frame - start) / step)
+FUNCTION in_clip(ghost, start, step, count) = 0 <= clip_index(ghost.frame) < count
+
+FUNCTION targets_payload(rig, start, step, count):
+    used <- all ghosts of rig in this scene, sorted by frame, inside the clip
+    IF none: RETURN None, 0
+    IF > 20: error
+    reject two targets with the same clip_index; reject LIMBS ghost with no limb chosen
+    temporarily unhide hidden ghosts and children (Blender doesn't evaluate hidden poses)
+    names <- rig bone names except "Root"; rest[n] <- bone rest rotation
+    FOR each target k (by clip frame):
+        IF in hidden collection: error
+        m <- rig_world^-1 @ ghost_world               // ghost in rig's space
+        r <- rotation of m
+        rot[n] <- C^T @ r @ pose_bone_matrix_rot[n] @ rest[n]^T @ C
+                   // global joint rotation relative to rest, in Kimodo axes
+        root <- C^T @ (m @ hips head)
+        poses += {frame: k, limbs: POSE ? null : sorted(limbs),
+                  root: root (5 decimals), rot: quaternions (w,x,y,z) per joint}
+    restore hide states
+    RETURN {joints: names, poses}, count
+
+
+-------------------------------------------------------------------------------------
+A10. STAND UP HELPER
+-------------------------------------------------------------------------------------
+
+FUNCTION starts_on_floor(scene):
+    IF NOT continue_motion OR not a Kimodo rig: False
+    h <- start_height(rig, next_start)
+    RETURN h is known AND h < 0.4 * rest hips height
+    // (the panel shows the Stand Up button when True)
+
+FUNCTION standing_pose(rig):        // rest pose with arms lowered
+    pose[every bone] <- identity
+    FOR each hand: upper arm, forearm <- hand's parent chain
+        down <- (±0.2 sideways, 0, -1); arm <- rotation taking (hand - shoulder) to down
+        bent <- 12 degrees forward on X applied to arm (forearm slightly in front)
+        set basis matrices for upper and lower so the chain follows (arm, bent)
+    RETURN pose
+
+OPERATOR StandUp:
+    require starts_on_floor
+    prompt <- "A person gets up from the ground"; duration <- 4 s; use_path <- False
+    start, tail <- next_clip; step, count <- clip_timing
+    frame <- clip's last frame
+    ghost <- create(rig, POSE, {}, frame, standing_pose(rig))
+    place(ghost, character_start(rig, tail))       // where the character lies, same facing
+
+
+-------------------------------------------------------------------------------------
+A11. GENERATE OPERATOR, POLLING, APPLYING THE RESULT
+-------------------------------------------------------------------------------------
+
+OPERATOR Generate:                                 // enabled only when no job is running
+    require rig is an armature; prompt <- collapse whitespace; must be non-empty
+    url <- check_url(prefs)
+    start, tail, continued_from <- next_clip(scene)
+    route <- use_path ? path_payload(rig, path, path_face) : None
+    goals, n_goals <- targets_payload(rig, start, clip_timing)
+    payload <- {
+        prompt, duration: min(duration, 10), seed, steps,
+        cfg: [cfg_text, cfg_constraint], post_process, transition_frames,
+        tail, path: route, targets: goals, model: rig_family(rig) }
+    meta <- {scene, rig name, prompt, start, continued_from, path?, n_goals, extend_scene}
+    job <- GenerationJob(url, payload, meta).start()      // background thread
+    STATE.job <- job
+    register timer poll_job(job) every 0.5 s
+    status "Generating '<prompt>' at frame <start> ..."
+
+TIMER poll_job(job):
+    IF STATE.job is not job: stop                       // cancelled or replaced
+    redraw UI
+    IF NOT job.done: RETURN 0.5                          // poll again
+    STATE.job <- None
+    IF cancelled: stop
+    IF error: status ERROR "Generation failed: ..."; stop
+    TRY action, strip, warnings <- apply_result(meta, result)
+    EXCEPT: status ERROR "Could not apply the motion"
+    ELSE:
+        message "Added '<strip>' (N frames, seed S) in T s"
+          + mean path error in cm (if path) + worst target error in cm (if targets)
+          + warnings
+        push an undo step "Kimodo: <strip>"
+
+FUNCTION apply_result(meta, result):               // main thread
+    scene, rig <- look up by name (rig gone -> error)
+    IF rig.kimodo_skeleton and result.skeleton differ: error "spawn a new rig"
+    bvh <- parse_bvh(result.bvh)
+    action, slot, info <- build_action(rig, bvh, name=prompt, scale=rig.kimodo_scale,
+                                       frame_start=1, scene_fps)
+    action.use_fake_user <- True
+    action custom props: kimodo_prompt, kimodo_seed, kimodo_fps, kimodo_frames,
+                         kimodo_model, kimodo_skeleton
+    IF result.tail: action["_kimodo_tail"] <- compact JSON(tail)   // continuation survives save/reload
+    track, strip <- push_action(rig, action, slot, meta.start)
+    IF extend_scene AND scene.frame_end < strip end: scene.frame_end <- ceil(strip end)
+    warnings <- result.warnings
+    IF path was sent:  result.path ? use_path <- False : warn "server ignored the path"
+    IF targets sent and none reported: warn "server ignored the targets"
+    IF bones missing: warn; IF rig has an active Action over the NLA: warn
+    RETURN action, strip, warnings
+
+
+-------------------------------------------------------------------------------------
+A12. SMALL OPERATORS
+-------------------------------------------------------------------------------------
+
+CheckServer : info <- health(url); show engine / model / skeleton / fps
+Cancel      : job.cancelled <- True; STATE.job <- None   (server still finishes; result dropped)
+AddStrip    : put an existing Kimodo action on the NLA again (append or playhead), extend range
+ReusePrompt : copy action.kimodo_prompt (and optionally kimodo_seed) into the settings
+SelectTarget: select ghost; in APPEND mode jump to its frame
+RemoveTarget: delete ghost and all its children (handles, holders, body copy)
+unregister  : cancel a running job, unregister classes
+
+
+=====================================================================================
+ PART B  -  MOTION SERVER
+=====================================================================================
+
+-------------------------------------------------------------------------------------
+B1. START-UP AND MODEL FILES
+-------------------------------------------------------------------------------------
+
+MAIN(args):    // --host 127.0.0.1 --port 8765 --model kimodo-soma-rp --device cuda
+               // --text-encoder-device --bvh-rest tpose|seed --api-key --mock
+    IF --mock: app <- App(MockEngine(fps, delay))
+    ELSE:
+        set TEXT_ENCODER_DEVICE if given
+        model <- use_local_models(args.model)       // BEFORE importing kimodo
+        TEXT_ENCODER_MODE default "local"
+        engine <- KimodoEngine(model, device, standard_tpose = (bvh_rest == tpose))
+        load(family): name <- find_motion_model(FAMILIES[family]) or raise ModelsMissing
+                      RETURN KimodoEngine(name, text_encoder = engine.model.text_encoder)  // share 16 GB encoder
+        app <- App(engine, api_key, families, load)
+    ON ModelsMissing: print help, exit 2
+    serve ThreadingHTTPServer(host, port) forever
+
+FAMILIES = {soma: "kimodo-soma-rp", smplx: "kimodo-smplx-rp"}
+
+FUNCTION use_local_models(motion_model):
+    root <- KIMODO_MODELS_DIR or server/models
+    require motion model folder + Llama-3-8B-Instruct + both LLM2Vec adapters complete
+    rewrite each adapter_config.base_model_name_or_path -> local Llama folder
+    env: CHECKPOINT_DIR, TEXT_ENCODERS_DIR <- root; HF_HUB_OFFLINE <- 1
+    RETURN resolved motion model folder name
+
+FUNCTION find_motion_model(name):
+    among folders matching "kimodo-<x>[-v<ver>]" that are complete (config.yaml + .complete):
+    pick exact name, or the highest version of the unversioned name
+
+FUNCTION is_complete(repo):
+    Llama  : config.json + index + every shard listed in the index
+    adapter: adapter_config.json + adapter_model.safetensors (+ tokenizer for the base adapter)
+    motion : config.yaml + ".complete"
+
+
+-------------------------------------------------------------------------------------
+B2. HTTP LAYER AND APP
+-------------------------------------------------------------------------------------
+
+HANDLER:
+    every request: IF api_key set AND header X-Kimodo-Key != api_key -> 401
+    GET  "/" or "/health" -> app.health()
+    GET  "/rig"           -> app.rig(query.model, query.body == "1")
+    POST "/generate"      -> body length must be 1..32 MiB; parse JSON; app.generate(body)
+    RequestError -> its status (400/409) with {ok:false, error}
+    any other exception -> 500 {ok:false, error:"Type: message"}  (traceback on server console)
+
+CLASS App:
+    engines <- {family_of(default engine): default engine}
+    lock    <- one mutex: the GPU runs one job at a time
+    busy    <- flag shown in /health
+
+    get_engine(family):                          // called with lock held
+        IF family empty: default
+        IF not loaded:
+            mock server: "soma" -> mock engine; others -> error
+            "mock" asked of a real server -> error "rig made with the mock server"
+            unknown family -> error
+            engines[family] <- load(family)       (ModelsMissing -> 409)
+        RETURN engines[family]
+
+    health(): {engine, model, fps, skeleton, device, busy,
+               features:[path, body, models, targets], models: available families}
+
+    rig(family, body):
+        WITH lock:
+            e <- get_engine(family)
+            out <- {bvh: e.rig_bvh(), fps, skeleton, engine, model, family}
+            IF body: out.body <- encode(e.body_mesh())  OR out.body_error <- message
+
+    generate(body):
+        WITH lock:
+            busy <- True
+            e   <- get_engine(body.model)
+            req <- parse_generate_request(body, e.fps)
+            out <- e.generate(**req)          // TailError/TargetError -> 400
+            busy <- False
+        RETURN {ok, prompt, bvh, fps, num_frames, seed, tail, path, targets,
+                warnings, elapsed, engine, model, skeleton}
+
+
+-------------------------------------------------------------------------------------
+B3. REQUEST VALIDATION   parse_generate_request(body, fps)
+-------------------------------------------------------------------------------------
+
+    prompt     <- whitespace-collapsed, required, <= 1000 chars
+    duration   <- 0.2..60 (default 4);  num_frames <- body.num_frames OR max(2, round(duration * fps))
+    seed       <- int; IF < 0: random in [0, 2^31-1)
+    cfg        <- one or two floats (default [2, 2])   // [text guidance, constraint guidance]
+    tail       <- object or null
+    path       <- parse_path(body.path)
+    targets    <- parse_targets(body.targets, num_frames)
+    steps      <- 1..1000 (default 100); transition_frames <- 1..60 (default 5)
+    post_process <- bool (default True)
+
+
+-------------------------------------------------------------------------------------
+B4. PATH PLANNING   (path_utils.py)
+-------------------------------------------------------------------------------------
+
+FUNCTION parse_path(raw):
+    need {points: 2..5000 finite [x, z] pairs, face}; total length >= 5 cm
+    RETURN {points (N,2), face}
+
+FUNCTION resample(pts, n):            // n evenly spaced points by arc length, ends included
+    drop zero-length segments; s <- cumulative length; interpolate x and z at linspace(0, L, n)
+
+FUNCTION smooth(pts, sigma=4):        // round corners with a Gaussian, ends fixed
+    radius r <- min(3*sigma, n-1); kernel k <- normalized Gaussian of width 2r+1
+    pad both ends by point-reflection (2*end - mirrored neighbours) so ends stay in place
+    convolve x and z ("valid")
+
+FUNCTION plan_path(path, num_frames, start=None):
+    pts <- path.points; gap <- 0
+    IF start (continuing a clip): gap <- |pts[0] - start|; prepend start to pts
+    extra <- start ? 1 : 0
+    xz, length <- resample(pts, num_frames + extra)       // CONSTANT SPEED over the clip
+    xz <- smooth(xz, 4)
+    tangent <- gradient(xz); angle <- unwrap(atan2(tangent.x, tangent.z))
+    RETURN {xz: xz[extra:], angle: angle[extra:], length, gap}
+        // frame 0 is one step ahead of where the character stands
+
+path_report(plan, root_xz) -> {length, gap, mean_error, max_error}  (|root - planned| per frame)
+path_warnings(plan): gap > 0.5 m -> "The path starts X m from the character ..."
+
+
+-------------------------------------------------------------------------------------
+B5. TARGET HANDLING   (target_utils.py)
+-------------------------------------------------------------------------------------
+
+FUNCTION parse_targets(raw, num_frames):
+    need {joints: [names], poses: [...]}; empty poses -> None; > 20 poses -> error
+    FOR each pose: frame in [0, num_frames); limbs null or subset of 4 limbs;
+                   root (3,) finite; rot (J,4) finite non-zero quaternions -> rotation matrices
+    sort by frame; reject duplicate frames
+    RETURN {joints, frames (K), limbs (K), root (K,3), grot (K,J,3,3)}
+
+FUNCTION target_locals(targets, names, parents):
+    reorder grot to the skeleton's joint order (missing joint -> "made for another rig?")
+    local[j] <- (root) grot[j]  |  grot[parent]^T @ grot[j]
+    RETURN (K,J,3,3)
+
+FUNCTION bend_to(xz, frames, goals):    // bend a per-frame ground track through the goals
+    keys <- {0: 0 offset, n-1: 0 offset} updated with {f: goal - xz[f]}
+    FOR consecutive keys a < b:
+        u <- linspace(0,1) over a..b
+        out[a..b] <- xz[a..b] + key[a] + (key[b] - key[a]) * smoothstep(u)     // u²(3-2u)
+    RETURN out
+
+FUNCTION reach_warnings(targets, start_xz, fps):
+    walk through targets in order from start_xz:
+        dist <- ground distance to the next target root; secs <- frames between / fps
+        IF dist > 15 cm AND dist / secs > 7 m/s: warn "too far, too little time"
+
+
+-------------------------------------------------------------------------------------
+B6. TAIL  (continuation data, motion_utils.py)
+-------------------------------------------------------------------------------------
+
+FUNCTION make_tail(engine, skeleton, fps, posed_joints, global_rot_mats, smooth_root_pos,
+                   heading, n = transition_frames):
+    n <- clamp(n, 1, T)
+    IF heading missing: heading <- (cos, sin) of heading_from_root_rot(root rotation)
+    RETURN {engine, skeleton, fps, n, joints: J,
+            posed_joints, global_rot_mats, smooth_root_pos, global_root_heading}
+            // each = last n frames, flattened, rounded to 5 decimals
+
+FUNCTION parse_tail(tail, skeleton):
+    IF empty: (None, None)
+    IF tail.skeleton != skeleton: (None, warning "made for another skeleton, spawn a new rig")
+    validate 1 <= n <= 120, 1 <= J <= 512, and array sizes
+    RETURN arrays reshaped: posed (n,J,3), grot (n,J,3,3), smooth_root (n,3), heading (n,2)
+
+FUNCTION heading_from_root_rot(R) = atan2(R[:,2].x, R[:,2].z)    // forward column
+
+
+-------------------------------------------------------------------------------------
+B7. KimodoEngine.generate  -  THE CORE ALGORITHM
+-------------------------------------------------------------------------------------
+
+INIT(model, device, standard_tpose, text_encoder=None):
+    model <- kimodo.load_model(model, device, text_encoder shared if given)
+    fps <- model.fps; skel_in <- model skeleton; skel_out <- output skeleton (or skel_in)
+    out_names, in_names <- joint names
+    subset <- None if same joints; index list if in ⊂ out; False if not mappable
+    native_bvh <- kimodo.exports.bvh available AND skeleton is SOMA
+
+FUNCTION generate(prompt, num_frames, seed, steps, cfg, post_process, transition_frames,
+                  tail, path, targets):
+    warnings <- []
+    seed_everything(seed)       // kimodo helper, else python/numpy/torch seeds
+
+    // ---------- 1. CONTINUATION FROM THE PREVIOUS CLIP ----------
+    constraints <- []; heading <- None; offset <- (0,0,0); n_tr <- 0
+    tail_data, warn <- parse_tail(tail, skeleton_name)
+    IF tail_data:
+        TRY constraints, heading, offset, n_tr <- continuation(tail_data, transition_frames)
+        EXCEPT e:      // fallback: position + facing only
+            warn "Pose continuation unavailable; continuing position and facing only"
+            offset  <- (last smooth_root.x, 0, last smooth_root.z)
+            heading <- atan2(last heading sin, cos); constraints <- []; n_tr <- 0
+
+    // ---------- 2. TARGET POSES IN KIMODO'S BONE LENGTHS ----------
+    IF targets:
+        t_rot, t_pose <- target_pose(targets)     // FK on Kimodo's skeleton
+        t_xz <- hips ground position of each target
+
+    // ---------- 3. PATH ----------
+    plan <- None
+    IF path:
+        start <- tail_data ? last smooth_root (x,z) : None
+        plan <- plan_path(path, num_frames, start); warnings += path_warnings(plan)
+        IF targets: plan.xz <- bend_to(plan.xz, target frames, t_xz)    // targets win over path
+        IF no tail:
+            offset <- (plan.xz[0].x, 0, plan.xz[0].z)                    // clip starts at the path start
+            heading <- path.face ? plan.angle[0] : None
+        constraints += path_constraint(plan, face, offset, n_tr, skip = target frames)
+
+    // ---------- 4. TARGET CONSTRAINTS ----------
+    IF targets:
+        IF no tail AND first target is at frame 0:        // the clip begins in that pose
+            offset  <- (t_xz[0].x, 0, t_xz[0].z)
+            heading <- heading_from_root_rot(t_rot[0, root])
+        begin <- no tail ? offset (x,z) : last smooth_root (x,z)
+        warnings += reach_warnings(targets, begin, fps)
+        constraints += target_constraints(targets, t_rot, t_pose, offset, n_tr)
+
+    // ---------- 5. RUN THE DIFFUSION MODEL ----------
+    out <- model(
+        prompts             = [prompt],                 // one-item lists keep the batch dim
+        num_frames          = [num_frames + n_tr],      // extra overlap frames at the front
+        num_denoising_steps = steps,
+        constraint_lst      = constraints,
+        cfg_weight          = cfg,                      // 1 value -> cfg_type "regular"
+        post_processing     = post_process,             // foot-skate clean-up, exact targets
+        first_heading_angle = heading (if any),
+        return_numpy        = True)
+    local  <- out.local_rot_mats  (T,J,3,3)   root <- out.root_positions (T,3)
+    posed  <- out.posed_joints; grot <- out.global_rot_mats
+    smooth <- out.smooth_root_pos; heading_out <- out.global_root_heading
+    (strip batch dims; missing local/root -> error)
+
+    // ---------- 6. MOVE BACK TO WORLD AND DROP THE OVERLAP ----------
+    root   += offset;  posed += offset;  smooth <- (smooth or root) + offset
+    IF n_tr AND T > n_tr + 1:
+        cut every array to frames [n_tr :]           // the overlap frames reproduce the old clip
+
+    // ---------- 7. OUTPUT ----------
+    bvh <- to_bvh(local, root)
+    tail_out <- make_tail(..., posed, grot, smooth, heading_out, transition_frames)
+                (if no global data: warn "next clip cannot continue from this one")
+    result <- {bvh, num_frames, tail: tail_out, warnings}
+    IF plan:    result.path    <- path_report(plan, smooth.xz)
+    IF targets: result.targets <- target_report(targets, t_pose, posed)
+    RETURN result
+
+FUNCTION continuation(tail, n_req):       // same constraints Kimodo uses for multi-prompt stitching
+    require subset mappable
+    n   <- min(tail.n, n_req)
+    pj  <- last n posed joints; gr <- last n global rotations; srp <- last n smooth root positions
+    offset <- (srp[0].x, 0, srp[0].z)            // move the overlap to the origin
+    pj <- pj - offset;  root2d <- (srp - offset).xz
+    map to model joints with subset
+    idx <- frames 0..n-1
+    constraints <- [ FullBodyConstraintSet(skel_in, idx, pj, gr, root2d),
+                     EndEffectorConstraintSet(... joints = LeftHand, RightHand, LeftFoot, RightFoot) ]
+    heading <- kimodo compute_heading_angle(pj)[first]  (fallback: tail heading at that frame)
+    RETURN constraints, heading, offset, n
+
+FUNCTION path_constraint(plan, face, offset, n_tr, skip):
+    keep <- all plan frames except target frames (targets set the root themselves)
+    heading <- face ? (cos, sin) of plan.angle[keep] : None
+    RETURN Root2DConstraintSet(skel_in, frames = keep + n_tr,
+                               xz = plan.xz[keep] - offset.xz, global_root_heading = heading)
+
+FUNCTION target_pose(targets):
+    local <- target_locals(targets, out_names, parents)
+    IF native SOMA BVH AND not standard T-pose: convert to Kimodo's standard T-pose space
+    rot, pos <- skel_out.fk(local, targets.root)
+    RETURN rot (K,J,3,3), pos (K,J,3)
+
+FUNCTION target_constraints(targets, rot, pos, offset, n_tr):
+    map to model joints; pos <- pos - offset; frames <- target frames + n_tr
+    full <- targets with limbs == null
+    IF full:
+        FullBodyConstraintSet(frames[full], pos[full], rot[full])
+        EndEffectorConstraintSet(frames[full], ..., 4 end effectors)     // adds hand/foot rotation
+    FOR limb in [LeftHand, RightHand, LeftFoot, RightFoot]:
+        ks <- targets whose limbs include limb
+        IF ks: <limb>ConstraintSet(frames[ks], pos[ks], rot[ks])
+               // one class per limb: Kimodo's clean-up tells them apart by class
+    RETURN list
+
+FUNCTION target_report(targets, want, got):
+    FOR each target: joints <- all (POSE) or the limb's expanded joints
+        error <- mean |want[k, joints] - got[frame, joints]|   (meters)
+
+
+-------------------------------------------------------------------------------------
+B8. REST SKELETON, BVH EXPORT, BODY MESH
+-------------------------------------------------------------------------------------
+
+FUNCTION rig_bvh():                    // what Blender uses to build the armature
+    2 frames, all local rotations identity, root height <- hip_height
+    RETURN to_bvh(local, root)
+
+FUNCTION hip_height() = neutral hips y - lowest neutral joint y     // feet on the ground
+
+FUNCTION to_bvh(local, root):
+    IF native SOMA: kimodo.exports.bvh.motion_to_bvh(local, root, skeleton, fps, standard_tpose)
+    ELSE generic_bvh: offsets from neutral joints (root offset = (0, hip_height, 0)),
+                      end sites 10 cm along the incoming bone, then write_bvh(...)
+
+FUNCTION write_bvh(names, parents, offsets, local_rot, root_pos, fps, end_sites):
+    HIERARCHY: recursive ROOT/JOINT blocks with OFFSET;
+               root CHANNELS 6 "Xposition Yposition Zposition Zrotation Yrotation Xrotation",
+               others CHANNELS 3 "Zrotation Yrotation Xrotation"; leaves get an End Site
+    MOTION: Frames T, Frame Time 1/fps
+    each frame: root position, then Euler ZYX degrees of every joint in emitted order
+    euler_zyx(R): y = asin(-R20); if cos y ok: x = atan2(R21,R22), z = atan2(R10,R00)
+                  else gimbal: x = atan2(-R12,R11), z = 0
+
+FUNCTION rest_pose():                  // joint rotations/positions of the spawned rig
+    hips <- OFFSET of the first joint parsed from rig_bvh (cm -> m for native)
+    local <- identity (converted to standard T-pose if needed)
+    FK down the hierarchy with neutral joint offsets
+
+FUNCTION body_mesh():
+    "somaskel77" -> soma_body (Kimodo's own skin_standard.npz)
+    "smplx22"    -> smplx_body (needs user-supplied SMPLX_NEUTRAL.npz)
+    else         -> BodyUnavailable
+
+FUNCTION soma_body(names, rest_rot, rest_pos):
+    load bind vertices, faces, bind transforms, LBS indices/weights; joints must match names
+    dense weights (V,J), normalized
+    verts <- repose(verts, dense, bind, rest transforms)
+    RETURN package(...)
+
+FUNCTION repose(V, W, bind, target):   // linear blend skinning from bind pose to rig rest pose
+    M[v] <- Σ_j W[v,j] * (target[j] @ bind[j]^-1);  v' <- M[v] @ (v, 1)
+
+FUNCTION smplx_body(names, rest_pos):
+    load v_template, shapedirs, faces, weights (55 joints), J_regressor, kintree (no pickle)
+    apply Kimodo's beta shape if present; rest joints <- J_regressor @ verts
+    bend the 30 finger joints to SMPL-X mean relaxed hands (axis-angle), FK, repose
+    fold finger/face joint weights (22..54) into their nearest body ancestor (<22)
+    translate so hips match rest_pos[0]
+
+FUNCTION package(...): drop weights < 1e-4, renormalize, store sparse (vertex, joint, weight)
+FUNCTION encode(mesh): base64 of little-endian float32 / int32 arrays + names
+
+
+-------------------------------------------------------------------------------------
+B9. MockEngine (procedural, keyword-driven, no AI)
+-------------------------------------------------------------------------------------
+
+    skeleton "mock_soma30" (30 joints), fps 30, optional artificial delay
+
+FUNCTION generate(...same signature...):
+    sleep(delay)
+    tail_data <- parse_tail(tail)
+    start_xz, start_heading <- last tail hips position and heading (or origin, 0)
+    local, root <- synthesize(prompt, num_frames, seed)
+    rotate the clip by start_heading around Y and move it to start_xz
+    IF path:
+        plan <- plan_path(path, T, start or None); bend through targets
+        root.xz <- plan.xz
+        IF face: re-turn hips so heading = plan.angle
+    IF targets:
+        warnings += reach_warnings
+        want <- ease_into(targets, local, root)
+    FK -> grot, gpos; heading per frame
+    bvh <- write_bvh(...); tail <- make_tail(...)
+    RETURN {bvh, num_frames, tail, warnings, path report, target errors}
+
+FUNCTION ease_into(targets, local, root, frames=12):
+    root.xz <- bend_to(root.xz, frames, target roots)
+    FOR each target at frame f:
+        w(t) <- smoothstep(1 - |t - f| / 12)
+        mixed <- local + w * (target_local - local); project back to rotation via SVD
+        root.y <- root.y + w * (target_root.y - root.y)
+    RETURN target joint positions (FK of target pose)
+
+FUNCTION synthesize(prompt, T, seed):
+    rng(seed); jitter ±10 %
+    mode <- first keyword match:
+        run/jog/sprint -> run | walk/stroll/march/step/pace -> walk | jump/hop/leap -> jump
+        squat/crouch/sit/kneel -> crouch | dance/groove -> dance | else idle
+    direction <- -1 if "backward(s)" / "back up"
+    walk/run : sinusoidal leg/shin/foot/arm swing at ~0.95/1.45 Hz with a 0.35 s ramp,
+               vertical bob, forward speed 1.3 / 3.2 m/s
+    jump     : crouch bumps before/after, parabolic air phase, arms up; forward if "forward"
+    crouch   : ease into bent legs, lowered hips (deeper for sit/kneel)
+    dance    : hip sway, chest twist, bouncing legs, arms waving, lateral shift
+    idle     : breathing chest, slight hip sway, arms down
+    layered upper-body: wave (left/right), raise/cheer, clap, punch/box, look around, nod
+    turn: spin 2π | turn around π | turn left/right ±π/2, eased over the clip
+    integrate speed along heading -> root path; hips rotation <- heading
+    RETURN local (T,J,3,3), root (T,3)
+
+
+=====================================================================================
+ PART C  -  END-TO-END SEQUENCE OF ONE "GENERATE" CLICK
+=====================================================================================
+
+ 1. [Blender] start <- after last strip (or playhead)
+ 2. [Blender] if Continue Motion: tail <- "_kimodo_tail" JSON of the strip ending before start
+ 3. [Blender] path  <- curve sampled into rig space as Kimodo (x, z) points   (optional)
+ 4. [Blender] targets <- ghosts inside [start, start + count*step), evaluated into
+              hips position + global joint quaternions in Kimodo axes         (optional)
+ 5. [Blender] POST /generate on a background thread; a 0.5 s timer polls for completion
+ 6. [Server ] lock GPU; pick/load the engine for the rig's family; validate request
+ 7. [Server ] tail      -> full-body + end-effector constraints on the first n_tr frames,
+                           clip shifted to the origin, first_heading_angle = previous facing
+ 8. [Server ] path      -> constant-speed, Gaussian-smoothed per-frame root track,
+                           bent through target hips, Root2D constraints (+ heading if facing)
+ 9. [Server ] targets   -> FK on Kimodo's skeleton -> full-body / per-limb constraints
+10. [Server ] Kimodo diffusion: text (Llama-3 + LLM2Vec embedding) + constraints
+              -> num_frames + n_tr frames of motion (optional foot clean-up)
+11. [Server ] add the offset back, drop the n_tr overlap frames, export BVH,
+              build new tail from the last transition_frames, report path/target errors
+12. [Blender] parse BVH -> FK -> per-bone basis = B^-1 Dp^-1 D B -> quaternion/location keys,
+              time-scaled by scene_fps / clip fps -> Action named after the prompt
+13. [Blender] store prompt/seed/model/tail on the Action, push it as an NLA strip on a free
+              "Kimodo" track, extend the scene range, turn Follow Path off, report, undo push
+14. The next prompt repeats from step 1 and continues seamlessly from this strip.

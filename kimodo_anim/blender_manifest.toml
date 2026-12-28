@@ -1,0 +1,20 @@
+schema_version = "1.0.0"
+
+id = "kimodo_text_to_animation"
+version = "0.5.1"
+name = "Kimodo Text to Animation"
+tagline = "Generate character animation from text with NVIDIA Kimodo"
+maintainer = "Kimodo Text to Animation contributors"
+type = "add-on"
+
+tags = ["Animation", "Rigging"]
+
+blender_version_min = "4.2.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+network = "Sends prompts to a Kimodo motion server (local by default)"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "*.pyc", "/.git/"]
