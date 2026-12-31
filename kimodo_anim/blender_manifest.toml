@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "kimodo"
-version = "0.7.0"
+version = "0.8.0"
 name = "Kimodo"
 tagline = "Generate character animation from text with NVIDIA Kimodo"
 maintainer = "Kimodo add-on contributors"

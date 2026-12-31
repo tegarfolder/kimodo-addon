@@ -2,7 +2,7 @@ r"""GUI smoke test: installed extension + mock server, then a screenshot of the 
 
 Run with an isolated profile so your own Blender setup is untouched:
     set BLENDER_USER_RESOURCES=%TEMP%\kimodo_bur
-    blender --command extension install-file -r user_default -e dist\kimodo-0.7.0.zip
+    blender --command extension install-file -r user_default -e dist\kimodo-0.8.0.zip
     blender --factory-startup --python tests\ui_check.py -- <screenshot.png>
 """
 

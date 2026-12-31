@@ -33,7 +33,7 @@ Describe a motion in plain words and get an animated skeleton in Blender, genera
 | Path | What it is |
 |---|---|
 | `kimodo_anim/` | The Blender add-on (Blender 4.2+ extension; tested on 5.2 LTS) |
-| `dist/kimodo-0.7.0.zip` | Built add-on, ready for *Install from Disk* |
+| `dist/kimodo-0.8.0.zip` | Built add-on, ready for *Install from Disk* |
 | `server/kimodo_server.py` | HTTP server that runs Kimodo (or a GPU-free mock) |
 | `server/setup_windows.bat` | Installs Kimodo natively on Windows into `server/.venv` |
 | `server/download_models.bat` | Downloads the models once into `server/models` |
@@ -46,10 +46,13 @@ Describe a motion in plain words and get an animated skeleton in Blender, genera
 ## 1. Install the add-on
 
 Blender → *Edit → Preferences → Get Extensions → ▾ → Install from Disk…* → pick
-`dist/kimodo-0.7.0.zip`. It is listed as **Kimodo**.
+`dist/kimodo-0.8.0.zip`. It is listed as **Kimodo**.
 
 The panel is in the 3D Viewport sidebar (**N**) and the NLA editor sidebar, tab **Kimodo**.
 The server address is set in the add-on preferences (default `http://127.0.0.1:8765`).
+
+To start the server from Blender (Windows), set **Start Server File** there to `server\start_kimodo_server.bat`
+in this folder. The panel then has a **Start Server** button.
 
 To rebuild the zip after changing the code:
 
@@ -99,7 +102,7 @@ After that the server works offline, so you can log out:
 & "server\.venv\Scripts\hf.exe" auth logout
 ```
 
-**Start**: double-click `server\start_kimodo_server.bat`. Wait for
+**Start**: click **Start Server** in the add-on, or double-click `server\start_kimodo_server.bat`. Wait for
 `listening on http://127.0.0.1:8765`. Stop the mock server first; both use that port.
 
 The real skeleton has 78 bones and the mock's has 30, so **spawn a new rig** after switching.
@@ -157,6 +160,7 @@ Useful options (`python kimodo_server.py --help`):
 | Control | What it does |
 |---|---|
 | ⟳ (server line) | Checks the server and shows engine / skeleton |
+| **Start Server** | Runs the *Start Server File* from the preferences in its own window and connects when the models are loaded. If a server already answers, it only connects. Shown while not connected. The server keeps running when Blender closes; close its window to stop it |
 | **Spawn Kimodo Rig** | Builds the armature at the 3D cursor and selects it as target |
 | Model | SOMA (default) or SMPL-X (research use only) for the next rig |
 | Body Mesh | Also spawn a skinned body. **Add Body Mesh** adds one to a rig that has none |
@@ -197,7 +201,9 @@ result, then click **Generate Animation**.
 - One-off actions get at most 4 seconds, because in longer clips Kimodo often just stands. A length in your prompt
   ("for 6 seconds") is kept. If the next clip has a path or a target, Seconds is left alone.
 - It uses the Llama 3 model that is already in `server/models`, offline. The first time takes about 20 seconds, then
-  about 10 per action. It borrows about 140 MB of the graphics card and reads the 16 GB model file through main memory.
+  about 10 per action. It borrows about 140 MB of the graphics card.
+- It needs about 14 GB of free memory (RAM) next to the running server, and says so if there is less. The model file is
+  used straight from disk, so Windows can take that memory back for other programs.
 - It needs server 1.3.0. After updating, close the server window and start it again.
 
 ### Following a path
@@ -328,7 +334,7 @@ A target's `limbs` is `null` (whole body) or some of `LeftHand`, `RightHand`, `L
 
 # The same test against the real Kimodo motion model. Text is left blank, so it needs the
 # Windows setup above but no Llama access. If a server is already running, set KIMODO_TEST_NO_LLAMA=1:
-# otherwise a second copy of Llama (about 20 GB) can run the computer out of memory.
+# Rephrase Prompt otherwise needs about 14 GB of free memory next to it.
 & "C:\Program Files\Blender Foundation\Blender 5.2\blender.exe" --background --factory-startup --python tests\test_e2e_blender.py -- --blank-kimodo
 
 # Text encoder loading from local folders, offline and logged out (tiny stand-in model).

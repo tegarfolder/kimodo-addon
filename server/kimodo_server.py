@@ -40,7 +40,7 @@ from rephrase import RephraseError  # noqa: E402
 from target_utils import TargetError, parse_targets  # noqa: E402
 
 API_VERSION = 1
-SERVER_VERSION = "1.4.0"
+SERVER_VERSION = "1.4.1"
 MAX_BODY_BYTES = 32 * 1024 * 1024
 
 

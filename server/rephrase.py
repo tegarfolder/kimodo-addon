@@ -1,8 +1,10 @@
 """Rewrites a prompt the way Kimodo likes it, with the Llama 3 model that is already here.
 
 Kimodo's text encoder is built on Meta-Llama-3-8B-Instruct, but with changed weights that can no
-longer write text. So this opens the original files next to it, the first time it is used. They stay
-in main memory. Reading is slow there, so the graphics card helps with that, one layer at a time: it
+longer write text. So this opens the original files next to it, the first time it is used. They are used
+straight from disk (memory-mapped) instead of copied: Windows caches them in free memory but reserves
+none for them. A 16 GB copy crashed the server when other programs had reserved much memory.
+Reading a text is slow on the processor, so the graphics card helps with that, one layer at a time: it
 needs about 140 MB, next to the motion model.
 
 The rules come from Kimodo's own guide (docs: Best Practices, Text Prompting) and from kicks and
@@ -12,7 +14,13 @@ jumps tried on the real model: quick actions need short clips, or the character 
 from __future__ import annotations
 
 import copy
+import glob
+import json
+import os
 import re
+import warnings
+
+import numpy as np
 
 MAX_CLIPS = 6
 MAX_PROMPT = 160
@@ -52,8 +60,49 @@ EXAMPLES = (
 )
 
 
+# With less than this the 15 GB of weights are read from disk again for every word, which takes minutes.
+MIN_FREE_GB = 14
+
+
 class RephraseError(ValueError):
     pass
+
+
+def check_memory():
+    import psutil
+    free = psutil.virtual_memory().available / 2 ** 30
+    if free < MIN_FREE_GB:
+        raise RephraseError(f"Rephrasing needs about {MIN_FREE_GB} GB of free memory (RAM), and only {free:.0f} GB "
+                            "is free. Close other programs and try again")
+
+
+def map_weights(folder, torch):
+    """{name: tensor} for the .safetensors files in the folder, read-only and backed by the files."""
+    tensors = {}
+    for path in sorted(glob.glob(os.path.join(folder, "*.safetensors"))):
+        data = np.memmap(path, dtype=np.uint8, mode="r")
+        start = 8 + int.from_bytes(data[:8].tobytes(), "little")
+        header = json.loads(data[8:start].tobytes())
+        header.pop("__metadata__", None)
+        for name, info in header.items():
+            if info["dtype"] != "BF16":
+                raise RuntimeError(f"{name} in {path} is {info['dtype']}, not BF16")
+            a, b = info["data_offsets"]
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # "not writable": nothing writes to the weights
+                raw = torch.from_numpy(data[start + a:start + b])
+            tensors[name] = raw.view(torch.bfloat16).reshape(info["shape"])
+    return tensors
+
+
+def open_model(folder, torch):
+    from transformers import AutoConfig, AutoModelForCausalLM
+    config = AutoConfig.from_pretrained(folder, local_files_only=True)
+    with torch.device("meta"):  # the structure only, without memory for the weights
+        model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
+    model.load_state_dict(map_weights(folder, torch), assign=True)
+    model.model.rotary_emb = type(model.model.rotary_emb)(config)  # calculated, so not in the files
+    return model.eval()
 
 
 def messages(prompt):
@@ -107,10 +156,11 @@ def _read_on_gpu(model, torch):
 class Rephraser:
     def __init__(self, folder):
         import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
+        from transformers import AutoTokenizer
+        check_memory()
         self.torch = torch
         self.tokenizer = AutoTokenizer.from_pretrained(folder, local_files_only=True)
-        self.model = AutoModelForCausalLM.from_pretrained(folder, dtype=torch.bfloat16, local_files_only=True).eval()
+        self.model = open_model(folder, torch)
         if torch.cuda.is_available():
             _read_on_gpu(self.model, torch)
         self.stop = [self.tokenizer.eos_token_id, self.tokenizer.convert_tokens_to_ids("<|eot_id|>")]

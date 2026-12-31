@@ -77,7 +77,7 @@ PER-OBJECT TARGET DATA (object.kimodo_target, used on ghost armatures)
     rig, frame, kind ('POSE' | 'LIMBS'), limbs (set of LeftHand/RightHand/LeftFoot/RightFoot), hidden
 
 PREFERENCES
-    server_url (default http://127.0.0.1:8765), api_key, request_timeout (900 s), extend_scene_range
+    server_url (default http://127.0.0.1:8765), server_bat (file for Start Server), api_key, request_timeout (900 s), extend_scene_range
 
 
 -------------------------------------------------------------------------------------
@@ -542,6 +542,9 @@ A12. SMALL OPERATORS
 -------------------------------------------------------------------------------------
 
 CheckServer : info <- health(url); show engine / model / skeleton / fps
+StartServer : on a thread: IF health(url) answers: connect only. ELSE run server_bat in its own console window
+              (--port if not 8765, api_key as KIMODO_API_KEY), then ask health(url) every 0.5 s until it answers,
+              the window closes (error) or 15 minutes pass (error)
 Cancel      : job.cancelled <- True; STATE.job <- None   (server still finishes; result dropped)
 AddStrip    : put an existing Kimodo action on the NLA again (append or playhead), extend range
 ReusePrompt : copy action.kimodo_prompt (and optionally kimodo_seed) into the settings

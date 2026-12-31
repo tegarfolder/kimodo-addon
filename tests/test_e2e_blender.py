@@ -13,6 +13,7 @@ Checks:
   * the optional body mesh follows the bones;
   * pose keyframes and hand/foot targets are reached in world space;
   * the character follows a curve in world space, also with a moved and rotated rig;
+  * the Start Server button runs a .bat file once, waits for the server and reports failures (Windows);
   * the animation can be retargeted to a Mixamo character that rests in an A-pose, Y-up and in centimeters.
 """
 
@@ -756,6 +757,79 @@ def cancelling(scene, rig):
     check("older version" in operators.STATE.message, "an old server is explained")
 
 
+def start_server_button():
+    """The Start Server button, with a .bat in a folder with an awkward name, on a port of its own."""
+    from kimodo_anim import client, operators, prefs
+    print("start server")
+    port = PORT + 1
+    url = f"http://127.0.0.1:{port}"
+    folder = tempfile.mkdtemp(prefix="kimodo (a) & b ")
+    script, flag = os.path.join(folder, "start it.bat"), os.path.join(folder, "started.txt")
+    defaults = prefs._Defaults
+
+    def write(line):
+        with open(script, "w") as f:
+            f.write(f'@echo off\necho x>>"%~dp0started.txt"\n{line}\n')
+
+    def starts():
+        return len(open(flag).readlines()) if os.path.exists(flag) else 0
+
+    def click():
+        try:
+            return bpy.ops.kimodo.start_server()
+        except RuntimeError:  # background mode turns operator error reports into exceptions
+            return {'CANCELLED'}
+
+    def finish():
+        start = operators.STATE.starting
+        start.thread.join(60)
+        operators.poll_start(start)
+        return start
+
+    old = defaults.server_url, defaults.server_bat, defaults.api_key
+    started = None
+    try:
+        defaults.server_bat = ""
+        check(click() == {'CANCELLED'} and "preferences" in operators.STATE.message, "no .bat set is explained")
+        defaults.server_bat = os.path.join(folder, "missing.bat")
+        check(click() == {'CANCELLED'} and "does not exist" in operators.STATE.message, "a missing .bat is explained")
+
+        write("exit /b 1")
+        defaults.server_bat, defaults.server_url = script, url
+        check(click() == {'FINISHED'} and not bpy.ops.kimodo.start_server.poll(), "cannot start twice at once")
+        finish()
+        check("window closed" in operators.STATE.message and operators.STATE.server is None,
+              f"a server that fails is reported ({operators.STATE.message})")
+
+        defaults.api_key = "secret"
+        write(f'"{sys.executable}" "{os.path.join(ROOT, "server", "kimodo_server.py")}" --mock %*')
+        assert click() == {'FINISHED'}
+        started = finish()
+        check((operators.STATE.server or {}).get("engine") == "mock" and "Connected" in operators.STATE.message,
+              f"server started on port {port} ({operators.STATE.message}, {started.elapsed:.1f}s)")
+        try:
+            client.health(url, api_key="wrong")
+            check(False, "the started server uses the API key")
+        except client.ServerError as exc:
+            check("401" in str(exc), "the started server uses the API key")
+
+        before = starts()
+        assert click() == {'FINISHED'}
+        again = finish()
+        check(again.process is None and starts() == before and operators.STATE.server is not None,
+              "a running server is not started again")
+    finally:
+        if started is not None and started.process is not None:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(started.process.pid)], capture_output=True)
+        defaults.server_url, defaults.server_bat, defaults.api_key = old
+
+    job = client.GenerationJob(url, {}, {"prompt": "x"}).start()
+    job.thread.join(60)
+    operators.STATE.job = job
+    operators.poll_job(job)
+    check(operators.STATE.server is None, "the button comes back when the server is gone")
+
+
 def operators_message():
     from kimodo_anim import operators
     return operators.STATE.message
@@ -881,6 +955,8 @@ def main():
         check(res == {'CANCELLED'} and "Cannot reach" in operators.STATE.message,
               "unreachable server reported cleanly")
         prefs._Defaults.server_url = URL
+        if os.name == 'nt':
+            start_server_button()
 
         if RENDER_DIR:
             scene.render.fps = 30

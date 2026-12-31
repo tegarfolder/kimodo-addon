@@ -6,7 +6,7 @@ motion is real Kimodo output but ignores the prompt. For testing only:
     server/.venv/Scripts/python.exe tests/blank_text.py                  engine check
     server/.venv/Scripts/python.exe tests/blank_text.py serve --port N   test server
 
-Set KIMODO_TEST_NO_LLAMA=1 to leave out Rephrase Prompt, which needs about 20 GB of free memory.
+Set KIMODO_TEST_NO_LLAMA=1 to leave out Rephrase Prompt, which needs about 14 GB of free memory.
 """
 import importlib.util
 import os

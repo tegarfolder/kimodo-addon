@@ -15,6 +15,10 @@ class ServerError(RuntimeError):
     pass
 
 
+class Unreachable(ServerError):
+    """Nothing answers at the server URL."""
+
+
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -45,7 +49,7 @@ def _request(base_url, path, payload=None, timeout=30.0, api_key=""):
             msg = str(exc)
         raise ServerError(f"Server error {exc.code}: {msg}") from None
     except urllib.error.URLError as exc:
-        raise ServerError(f"Cannot reach the Kimodo server at {base_url} ({exc.reason}). "
+        raise Unreachable(f"Cannot reach the Kimodo server at {base_url} ({exc.reason}). "
                           f"Is it running?") from None
     except TimeoutError:
         raise ServerError(f"The Kimodo server did not answer within {timeout:.0f}s") from None
@@ -83,6 +87,7 @@ class GenerationJob:
         self.api_key = api_key
         self.result = None
         self.error = None
+        self.unreachable = False
         self.done = False
         self.cancelled = False
         self.cancel_error = None
@@ -99,6 +104,7 @@ class GenerationJob:
                                    api_key=self.api_key)
         except Exception as exc:
             self.error = str(exc)
+            self.unreachable = isinstance(exc, Unreachable)
         finally:
             self.done = True
 

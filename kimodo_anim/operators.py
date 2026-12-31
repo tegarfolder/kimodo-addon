@@ -1,4 +1,4 @@
-"""Operators: check server, spawn rig, generate, cancel, reuse actions."""
+"""Operators: start and check server, spawn rig, generate, cancel, reuse actions."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import traceback
 import bpy
 from bpy.props import EnumProperty, StringProperty
 
-from . import client, nla, path, retarget, targets
+from . import client, launcher, nla, path, retarget, targets
 from .body import BodyError, build_body, find_body
 from .bvh import BVHError, parse_bvh
 from .motion import MotionError, action_slot, build_action
@@ -25,6 +25,7 @@ GET_UP_SECONDS = 4.0
 class _State:
     job = None            # client.GenerationJob while a request is running
     server = None         # last /health answer
+    starting = None       # launcher.ServerStart while the server starts up
     message = ""
     level = 'INFO'
 
@@ -56,6 +57,21 @@ def _check_url(prefs):
         raise client.ServerError("Online access is disabled in Blender's preferences "
                                  "(System > Network). Enable it to use a remote server.")
     return url
+
+
+def connected(info):
+    STATE.server = info
+    set_message(f"Connected: {info.get('engine')} / {info.get('model')} "
+                f"({info.get('skeleton')}, {info.get('fps')} fps)")
+
+
+def note_server(url, api_key):
+    """The server just answered something else: show it as connected too."""
+    if STATE.server is None:
+        try:
+            STATE.server = client.health(url, api_key=api_key)
+        except client.ServerError:
+            pass
 
 
 def rig_family(rig):
@@ -170,6 +186,10 @@ def poll_job(job):
     if job.cancelled:
         return None
     rephrasing = job.path == "/rephrase"
+    if job.unreachable:
+        STATE.server = None  # brings the Start Server button back
+    elif not job.error:
+        note_server(job.base_url, job.api_key)
     if job.error:
         if rephrasing and "Unknown endpoint" in job.error:
             job.error = "This server is an older version. Close it and start it again"
@@ -244,9 +264,49 @@ class KIMODO_OT_check_server(bpy.types.Operator):
             set_message(str(exc), 'ERROR')
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
-        STATE.server = info
-        set_message(f"Connected: {info.get('engine')} / {info.get('model')} "
-                    f"({info.get('skeleton')}, {info.get('fps')} fps)")
+        connected(info)
+        return {'FINISHED'}
+
+
+def poll_start(start):
+    """Timer callback while the server starts up."""
+    if STATE.starting is not start:
+        return None
+    if start.done:
+        STATE.starting = None
+        if start.error:
+            set_message(f"Could not start the server: {start.error}", 'ERROR')
+        else:
+            connected(start.info)
+    redraw_ui()
+    return None if start.done else 0.5
+
+
+class KIMODO_OT_start_server(bpy.types.Operator):
+    bl_idname = "kimodo.start_server"
+    bl_label = "Start Server"
+    bl_description = ("Run the Start Server File from the add-on preferences in its own window. "
+                      "Close that window to stop the server")
+
+    @classmethod
+    def poll(cls, context):
+        return STATE.starting is None
+
+    def execute(self, context):
+        prefs = get_prefs(context)
+        try:
+            launcher.check_script(prefs.server_bat)
+            url = _check_url(prefs)
+            if not client.is_local_url(url):
+                raise launcher.LaunchError("The server URL is on another computer. Start the server there")
+        except (client.ServerError, launcher.LaunchError) as exc:
+            set_message(str(exc), 'ERROR')
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        STATE.server = None
+        STATE.starting = start = launcher.ServerStart(prefs.server_bat, url, prefs.api_key).start()
+        bpy.app.timers.register(functools.partial(poll_start, start), first_interval=0.5)
+        set_message("The server is loading its models. Its window shows the progress")
         return {'FINISHED'}
 
 
@@ -280,6 +340,7 @@ class KIMODO_OT_spawn_rig(bpy.types.Operator):
         rig["kimodo_engine"] = str(info.get("engine", ""))
         rig["kimodo_family"] = str(info.get("family", ""))
         s.rig = rig
+        note_server(prefs.server_url.strip(), prefs.api_key)
         msg = f"Spawned '{rig.name}' with {len(bvh.joints)} bones ({info.get('skeleton')})"
         problem = _add_body(rig, info) if s.with_body else ""
         if problem:
@@ -760,6 +821,7 @@ class KIMODO_OT_retarget(bpy.types.Operator):
 
 classes = (
     KIMODO_OT_check_server,
+    KIMODO_OT_start_server,
     KIMODO_OT_spawn_rig,
     KIMODO_OT_add_body,
     KIMODO_OT_new_path,
@@ -787,5 +849,8 @@ def unregister():
     if STATE.job is not None:
         STATE.job.cancel()
         STATE.job = None
+    if STATE.starting is not None:
+        STATE.starting.stopped = True
+        STATE.starting = None
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

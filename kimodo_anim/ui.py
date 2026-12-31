@@ -1,6 +1,6 @@
 import bpy
 
-from . import path, retarget, targets
+from . import client, launcher, path, retarget, targets
 from .body import find_body
 from .operators import STATE, clip_targets, clip_timing, next_clips, next_start, starts_on_floor
 from .prefs import get_prefs
@@ -55,6 +55,20 @@ class KimodoPanelBase:
 
 class KimodoMainPanel(KimodoPanelBase):
     bl_label = "Text to Animation"
+
+    def draw_start_server(self, layout, prefs):
+        start = STATE.starting
+        if start is not None:
+            row = layout.row()
+            row.enabled = False
+            row.operator("kimodo.start_server", text=f"Starting Server... {start.elapsed:.0f}s", icon='SORTTIME')
+        elif STATE.server or not launcher.SUPPORTED or not client.is_local_url(prefs.server_url):
+            return
+        elif prefs.server_bat:
+            layout.operator("kimodo.start_server", icon='PLAY')
+        else:
+            layout.operator("preferences.addon_show", text="Set Up Start Server...",
+                            icon='PREFERENCES').module = __package__
 
     def draw_prompt(self, layout, s):
         col = layout.column(align=True)
@@ -134,6 +148,7 @@ class KimodoMainPanel(KimodoPanelBase):
         else:
             row.label(text=prefs.server_url, icon='URL')
         row.operator("kimodo.check_server", text="", icon='FILE_REFRESH')
+        self.draw_start_server(layout, prefs)
 
         # Rig
         col = layout.column(align=True)
