@@ -2,7 +2,7 @@ r"""GUI smoke test: installed extension + mock server, then a screenshot of the 
 
 Run with an isolated profile so your own Blender setup is untouched:
     set BLENDER_USER_RESOURCES=%TEMP%\kimodo_bur
-    blender --command extension install-file -r user_default -e dist\kimodo_text_to_animation-0.5.1.zip
+    blender --command extension install-file -r user_default -e dist\kimodo-0.7.0.zip
     blender --factory-startup --python tests\ui_check.py -- <screenshot.png>
 """
 
@@ -20,7 +20,7 @@ import bpy
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT = 8798
 URL = f"http://127.0.0.1:{PORT}"
-MODULE = "bl_ext.user_default.kimodo_text_to_animation"
+MODULE = "bl_ext.user_default.kimodo"
 OUT = sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else os.path.join(ROOT, "ui_check.png")
 
 server = subprocess.Popen([sys.executable, os.path.join(ROOT, "server", "kimodo_server.py"), "--mock",

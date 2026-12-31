@@ -10,7 +10,7 @@ import traceback
 import bpy
 from bpy.props import EnumProperty, StringProperty
 
-from . import client, nla, path, targets
+from . import client, nla, path, retarget, targets
 from .body import BodyError, build_body, find_body
 from .bvh import BVHError, parse_bvh
 from .motion import MotionError, action_slot, build_action
@@ -728,6 +728,36 @@ class KIMODO_OT_reuse_prompt(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class KIMODO_OT_retarget(bpy.types.Operator):
+    bl_idname = "kimodo.retarget"
+    bl_label = "Retarget to Character"
+    bl_description = ("Copy everything that plays on the Kimodo rig to the character, as one new Action. "
+                      "Planted feet stay in place. Run it again after changing the animation")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return STATE.job is None and is_kimodo_rig(context.scene.kimodo.rig)
+
+    def execute(self, context):
+        scene, s = context.scene, context.scene.kimodo
+        character = s.character or retarget.find_character(context)
+        if character is None:
+            self.report({'ERROR'}, "Pick the character first (a Rigify or Mixamo armature)")
+            return {'CANCELLED'}
+        ik = [k for k, mode in (("arms", s.arm_controls), ("legs", s.leg_controls)) if mode == 'IK']
+        try:
+            action = retarget.retarget(scene, s.rig, character, ik)
+        except retarget.RetargetError as exc:
+            set_message(f"Could not retarget: {exc}", 'ERROR')
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        s.character = character
+        first, last = (int(round(f)) for f in action.frame_range)
+        set_message(f"Retargeted frames {first} to {last} to '{character.name}' as '{action.name}'")
+        return {'FINISHED'}
+
+
 classes = (
     KIMODO_OT_check_server,
     KIMODO_OT_spawn_rig,
@@ -744,6 +774,7 @@ classes = (
     KIMODO_OT_cancel,
     KIMODO_OT_add_strip,
     KIMODO_OT_reuse_prompt,
+    KIMODO_OT_retarget,
 )
 
 

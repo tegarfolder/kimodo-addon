@@ -8,7 +8,7 @@ from bpy.props import (
     StringProperty,
 )
 
-from . import targets
+from . import retarget, targets
 
 
 def _armature_poll(self, obj):
@@ -48,6 +48,16 @@ class KimodoTarget(bpy.types.PropertyGroup):
 
 def _curve_poll(self, obj):
     return obj.type == 'CURVE'
+
+
+def _character_poll(self, obj):
+    return retarget.kind_of(obj) is not None
+
+
+_LIMB_CONTROLS = [
+    ('FK', "FK", "Key the FK controls: every joint is turned like the source"),
+    ('IK', "IK", "Key the IK controls: hands or feet, plus elbow or knee targets. Easier to adjust by hand"),
+]
 
 
 class KimodoSettings(bpy.types.PropertyGroup):
@@ -148,6 +158,17 @@ class KimodoSettings(bpy.types.PropertyGroup):
         description="Frames of the previous clip used to continue the motion",
         default=5, min=1, max=30,
     )
+    character: PointerProperty(
+        name="Character",
+        description="Armature that receives the animation: a Rigify human rig, the control rig made by the Mixamo Rig "
+                    "add-on, or a plain Mixamo skeleton",
+        type=bpy.types.Object,
+        poll=_character_poll,
+    )
+    arm_controls: EnumProperty(name="Arms", description="Which controls get the arm animation",
+                               items=_LIMB_CONTROLS, default='FK')
+    leg_controls: EnumProperty(name="Legs", description="Which controls get the leg animation",
+                               items=_LIMB_CONTROLS, default='FK')
     show_advanced: BoolProperty(name="Advanced", default=False)
     action_index: IntProperty(name="Active Kimodo Action", default=0)
 

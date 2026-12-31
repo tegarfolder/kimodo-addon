@@ -1,10 +1,10 @@
 schema_version = "1.0.0"
 
-id = "kimodo_text_to_animation"
-version = "0.5.1"
-name = "Kimodo Text to Animation"
+id = "kimodo"
+version = "0.7.0"
+name = "Kimodo"
 tagline = "Generate character animation from text with NVIDIA Kimodo"
-maintainer = "Kimodo Text to Animation contributors"
+maintainer = "Kimodo add-on contributors"
 type = "add-on"
 
 tags = ["Animation", "Rigging"]

@@ -24,7 +24,7 @@ from mathutils import Euler, Vector
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT = 8796
 URL = f"http://127.0.0.1:{PORT}"
-M = "bl_ext.user_default.kimodo_text_to_animation"
+M = "bl_ext.user_default.kimodo"
 OUT = sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else os.path.join(ROOT, "click_check.png")
 VENV = os.path.join(ROOT, "server", ".venv", "Scripts", "python.exe")
 bpy.context.preferences.view.show_splash = False

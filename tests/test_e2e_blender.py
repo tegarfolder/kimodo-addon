@@ -12,7 +12,8 @@ Checks:
   * clips still line up when the scene fps differs from the motion fps;
   * the optional body mesh follows the bones;
   * pose keyframes and hand/foot targets are reached in world space;
-  * the character follows a curve in world space, also with a moved and rotated rig.
+  * the character follows a curve in world space, also with a moved and rotated rig;
+  * the animation can be retargeted to a Mixamo character that rests in an A-pose, Y-up and in centimeters.
 """
 
 import json
@@ -554,6 +555,157 @@ def rephrase_prompt(scene, rig):
     s.next_clips = ""
 
 
+def mixamo_character(scene):
+    """A Mixamo skeleton the way its FBX files import: Y-up, centimeters, here with the arms 35 degrees down."""
+    down = math.radians(35)
+    side = {"Shoulder": (0.05, 0.03, 1.42), "Arm": (0.17, 0.04, 1.42), "UpLeg": (0.1, 0.0, 0.9), "Leg": (0.1, 0.0, 0.5),
+            "Foot": (0.1, 0.02, 0.12), "ToeBase": (0.1, -0.09, 0.02), "Toe_End": (0.1, -0.17, 0.02)}
+    for name, reach in (("ForeArm", 0.26), ("Hand", 0.5), ("HandMiddle1", 0.6), ("HandMiddle2", 0.64)):
+        side[name] = (0.17 + reach * math.cos(down), 0.04, 1.42 - reach * math.sin(down))
+    joints = [("Hips", None, (0, 0, 0.96)), ("Spine", "Hips", (0, 0, 1.06)), ("Spine1", "Spine", (0, 0, 1.18)),
+              ("Spine2", "Spine1", (0, 0.01, 1.3)), ("Neck", "Spine2", (0, 0.03, 1.47)),
+              ("Head", "Neck", (0, 0.02, 1.56)), ("HeadTop_End", "Head", (0, 0.02, 1.76))]
+    chains = (("Spine2", "Shoulder", "Arm", "ForeArm", "Hand", "HandMiddle1", "HandMiddle2"),
+              ("Hips", "UpLeg", "Leg", "Foot", "ToeBase", "Toe_End"))
+    for s, sign in (("Left", 1), ("Right", -1)):
+        for first, *rest in chains:
+            for above, name in zip([first] + [s + n for n in rest], rest):
+                x, y, z = side[name]
+                joints.append((s + name, above, (sign * x, y, z)))
+    obj = bpy.data.objects.new("Mixamo", bpy.data.armatures.new("Mixamo"))
+    scene.collection.objects.link(obj)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.mode_set(mode='EDIT')
+    bones = {}
+    for name, above, (x, y, z) in joints:
+        b = bones[name] = obj.data.edit_bones.new("mixamorig1:" + name)
+        b.head = (100 * x, 100 * z, -100 * y)
+        b.tail = b.head + type(b.head)((0, 5, 0))
+        b.roll = 0.4  # the result must not depend on it
+        if above:
+            b.parent = bones[above]
+    bpy.ops.object.mode_set(mode='OBJECT')
+    obj.rotation_euler = (math.pi / 2, 0, 0)
+    obj.scale = (0.01, 0.01, 0.01)
+    obj.location = (3, 1, 0)
+    return obj
+
+
+def retarget_character(scene, rig):
+    print("retarget to a character")
+    from kimodo_anim import nla, operators, retarget
+    s = scene.kimodo
+    check(retarget.kind_of(rig) is None and retarget.find_character(bpy.context) is None, "a Kimodo rig is not a character")
+    try:
+        res = bpy.ops.kimodo.retarget()
+    except RuntimeError as exc:
+        res = str(exc)
+    check("Pick the character" in str(res), "missing character reported cleanly")
+
+    obj = mixamo_character(scene)
+    before = bpy.data.actions.new("Made by hand")
+    obj.animation_data_create().action = before
+    frame = scene.frame_current
+    assert bpy.ops.kimodo.retarget() == {'FINISHED'}, operators.STATE.message
+    action = obj.animation_data.action
+    check(s.character == obj and action.name.startswith("Mixamo - "), f"new Action on the character ('{action.name}')")
+    check(before.use_fake_user and scene.frame_current == frame, "old Action kept, playhead not moved")
+    strips = [x for _, x in nla.all_strips(rig)]
+    first, last = min(x.frame_start for x in strips), max(x.frame_end for x in strips)
+    check(abs(action.frame_range[0] - first) < 1 and abs(action.frame_range[1] - last) < 1,
+          f"covers all {len(strips)} strips (frames {action.frame_range[0]:.0f} to {action.frame_range[1]:.0f})")
+
+    compare(scene, rig, obj, lambda n: "mixamorig1:" + n, 0.1)
+
+    assert bpy.ops.kimodo.retarget() == {'FINISHED'}
+    check(obj.animation_data.action != action and action.name in bpy.data.actions, "a second click keeps the first Action")
+    bpy.data.objects.remove(obj)
+    retarget_rigify(scene, rig)
+
+
+def retarget_rigify(scene, rig):
+    print("retarget to a Rigify rig, FK and IK")
+    import addon_utils
+    from kimodo_anim import retarget
+    s = scene.kimodo
+    addon_utils.enable("rigify", default_set=True)  # it needs its preferences
+    bpy.ops.object.armature_human_metarig_add()
+    meta = bpy.context.object
+    bpy.ops.pose.rigify_generate()
+    obj = next(o for o in scene.objects if o.type == 'ARMATURE' and "torso" in o.data.bones)
+    bpy.data.objects.remove(meta)
+    check(retarget.kind_of(obj) == 'RIGIFY', "generated Rigify rig recognised")
+    s.character = obj
+
+    def part_bone(n):
+        side = n.startswith("Left") and ".L" or ".R"
+        name = n.replace("Left", "").replace("Right", "")
+        return "ORG-" + {"Arm": "upper_arm", "ForeArm": "forearm", "Hand": "hand", "UpLeg": "thigh", "Leg": "shin",
+                         "Foot": "foot", "ToeBase": "toe"}[name] + side
+    for mode, limit in (("FK", 0.1), ("IK", 15.0)):
+        s.arm_controls = s.leg_controls = mode
+        assert bpy.ops.kimodo.retarget() == {'FINISHED'}
+        action = obj.animation_data.action
+        check(action.name.startswith("Rigify - "), f"{mode}: new Action ('{action.name}')")
+        compare(scene, rig, obj, part_bone, limit, mode + ": ")
+        on = {p: obj.pose.bones[p]["IK_FK"] for p in ("upper_arm_parent.L", "thigh_parent.R")}
+        check(all(v == (mode == "FK") for v in on.values()), f"{mode}: limbs switched to {mode}")
+    s.arm_controls = s.leg_controls = 'FK'
+    s.character = None
+    bpy.data.objects.remove(obj)
+
+
+def compare(scene, rig, obj, bone_name, arm_limit, label=""):
+    """Check what plays on the character, after all its constraints, against the Kimodo rig."""
+    from kimodo_anim import retarget
+    action = obj.animation_data.action
+
+    def joints(ob, names):
+        ev = ob.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        m = np.array(ev.matrix_world)
+        return {n: m[:3, :3] @ np.array(ev.pose.bones[b].head) + m[:3, 3] for n, b in names.items()}
+    arms = [("Left" + a, "Left" + b) for a, b in (("Arm", "ForeArm"), ("ForeArm", "Hand"))]
+    arms += [(a.replace("Left", "Right"), b.replace("Left", "Right")) for a, b in arms]
+    legs = [(f"{x}UpLeg", f"{x}Leg") for x in ("Left", "Right")] + [(f"{x}Leg", f"{x}Foot") for x in ("Left", "Right")]
+    names = {n for pair in arms + legs for n in pair} | {"LeftToeBase", "RightToeBase"}
+    turn_back = np.array(rig.matrix_world.to_3x3().normalized())
+    # An IK elbow eases to its natural side while the arm is almost straight (the mock's wave bends it
+    # sideways, which real elbows cannot do). Once it is clearly bent, it must match.
+    worst = {"arms": 0.0, "legs": 0.0, "bent arms": 0.0}
+    slides = []
+    last_feet = None
+    for f in range(int(action.frame_range[0]), int(action.frame_range[1]) + 1):
+        scene.frame_set(f)
+        src = joints(rig, {n: retarget.SOURCE[n] for n in names})
+        dst = joints(obj, {n: bone_name(n) for n in names})
+        for key, pairs in (("arms", arms), ("legs", legs)):
+            for a, b in pairs:
+                u = turn_back.T @ (src[b] - src[a])
+                v = dst[b] - dst[a]
+                cos = np.dot(u, v) / np.linalg.norm(u) / np.linalg.norm(v)
+                off = math.degrees(math.acos(min(1.0, cos)))
+                worst[key] = max(worst[key], off)
+                if key == "arms":
+                    side = a.replace("ForeArm", "").replace("Arm", "")
+                    upper = src[f"{side}ForeArm"] - src[f"{side}Arm"]
+                    lower = src[f"{side}Hand"] - src[f"{side}ForeArm"]
+                    cos = np.dot(upper, lower) / np.linalg.norm(upper) / np.linalg.norm(lower)
+                    if cos < math.cos(math.radians(35)):
+                        worst["bent arms"] = max(worst["bent arms"], off)
+        feet = [(src[n], dst[n]) for n in ("LeftToeBase", "RightToeBase")]
+        if last_feet:
+            slides += [np.linalg.norm(b[1] - a[1]) for a, b in zip(last_feet, feet)
+                       if np.linalg.norm(b[0] - a[0]) < 0.002 and b[0][2] < 0.05]
+        last_feet = feet
+    check(worst["arms"] < arm_limit, f"{label}arms point the same way ({worst['arms']:.3f} degrees off)")
+    check(0.0 < worst["bent arms"] < min(1.0, arm_limit),
+          f"{label}bent elbows match ({worst['bent arms']:.3f} degrees off)")
+    check(worst["legs"] < 25.0, f"{label}legs stay close to the source ({worst['legs']:.1f} degrees at most)")
+    check(len(slides) > 20 and max(slides) < 0.004,
+          f"{label}planted feet stay in place ({max(slides, default=0) * 1000:.1f} mm per frame at most, "
+          f"{len(slides)} checked)")
+
+
 def cancelling(scene, rig):
     """Cancel stops the work on the server, and the next clip can be made right away."""
     from kimodo_anim import client, operators
@@ -708,6 +860,7 @@ def main():
         test_targets(rig, scene)
         stand_up(scene, rig)
         rephrase_prompt(scene, rig)
+        retarget_character(scene, rig)
         cancelling(scene, rig)
 
         print("error handling")

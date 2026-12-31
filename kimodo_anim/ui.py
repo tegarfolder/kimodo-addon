@@ -1,6 +1,6 @@
 import bpy
 
-from . import path, targets
+from . import path, retarget, targets
 from .body import find_body
 from .operators import STATE, clip_targets, clip_timing, next_clips, next_start, starts_on_floor
 from .prefs import get_prefs
@@ -200,6 +200,24 @@ class KimodoLibraryPanel(KimodoPanelBase):
         row.operator("kimodo.reuse_prompt", text="Reuse Prompt", icon='TEXT')
 
 
+class KimodoRetargetPanel(KimodoPanelBase):
+    bl_label = "Retarget"
+
+    def draw(self, context):
+        layout = self.layout
+        s = context.scene.kimodo
+        kind = retarget.kind_of(s.character)
+        layout.prop(s, "character", text="", icon='OUTLINER_OB_ARMATURE')
+        if kind != 'MIXAMO':  # a plain skeleton has no IK controls
+            col = layout.column(align=True)
+            for name in ("arm_controls", "leg_controls"):
+                row = col.split(factor=0.3, align=True)
+                row.label(text=s.bl_rna.properties[name].name)
+                row.row(align=True).prop(s, name, expand=True)
+        name = {'RIGIFY': "Rigify", 'MIXAMO': "Mixamo", 'MIXAMO_RIG': "Mixamo"}.get(kind, "Character")
+        layout.operator("kimodo.retarget", text=f"Retarget to {name}", icon='CON_ARMATURE')
+
+
 class KIMODO_PT_view3d(KimodoMainPanel, bpy.types.Panel):
     bl_idname = "KIMODO_PT_view3d"
     bl_space_type = 'VIEW_3D'
@@ -207,6 +225,11 @@ class KIMODO_PT_view3d(KimodoMainPanel, bpy.types.Panel):
 
 class KIMODO_PT_view3d_library(KimodoLibraryPanel, bpy.types.Panel):
     bl_idname = "KIMODO_PT_view3d_library"
+    bl_space_type = 'VIEW_3D'
+
+
+class KIMODO_PT_view3d_retarget(KimodoRetargetPanel, bpy.types.Panel):
+    bl_idname = "KIMODO_PT_view3d_retarget"
     bl_space_type = 'VIEW_3D'
 
 
@@ -220,11 +243,18 @@ class KIMODO_PT_nla_library(KimodoLibraryPanel, bpy.types.Panel):
     bl_space_type = 'NLA_EDITOR'
 
 
+class KIMODO_PT_nla_retarget(KimodoRetargetPanel, bpy.types.Panel):
+    bl_idname = "KIMODO_PT_nla_retarget"
+    bl_space_type = 'NLA_EDITOR'
+
+
 classes = (
     KIMODO_UL_actions,
     KIMODO_PT_view3d,
+    KIMODO_PT_view3d_retarget,
     KIMODO_PT_view3d_library,
     KIMODO_PT_nla,
+    KIMODO_PT_nla_retarget,
     KIMODO_PT_nla_library,
 )
 

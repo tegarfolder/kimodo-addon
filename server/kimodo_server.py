@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kimodo motion server for the Blender "Kimodo Text to Animation" add-on.
+"""Kimodo motion server for the Blender "Kimodo" add-on.
 
 Endpoints (JSON):
   GET  /health    engine, model, fps, skeleton, busy flag
