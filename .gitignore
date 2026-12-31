@@ -11,3 +11,6 @@ tutorial/*.mp4
 # Blender backups, local secrets
 *.blend1
 .env
+
+# Models for the installer package
+installer/server/

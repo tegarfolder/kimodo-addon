@@ -28,6 +28,8 @@ Describe a motion in plain words and get an animated skeleton in Blender, genera
 **Video tutorial** (3 minutes): `tutorial/Text to Animation - Tutorial.mp4`. It was recorded with an earlier build
 (numbered 1.2.0 then), where the handles were thin outlines and only on the hands and feet.
 
+**New PC?** Start with [Install on another PC](#install-on-another-pc).
+
 ## What's in this folder
 
 | Path | What it is |
@@ -41,7 +43,117 @@ Describe a motion in plain words and get an animated skeleton in Blender, genera
 | `server/setup_wsl.sh`, `server/run_server.sh` | Install and start the real server in WSL2/Linux |
 | `server/start_kimodo_server_wsl.bat` | Starts the WSL server from Windows |
 | `server/start_mock_server.bat` | Starts the mock server on Windows (uses Blender's Python) |
+| `installer/` | One-click installer for another PC (needs a copy of the models next to it) |
 | `tests/` | Automated end-to-end test (background Blender) and a UI smoke test |
+
+## Install on another PC
+
+Follow these steps in order on a Windows PC with an NVIDIA graphics card. No strong graphics card there?
+See [Use the server from another PC](#use-the-server-from-another-pc).
+
+**One click:** `installer/` does steps 1 to 4 below. To make a package, put a copy of `server\models` next to the
+installer as `installer\server\models`, copy that `installer` folder to the other PC and double-click
+`Install Kimodo.bat`. It installs into `C:\kimodo-addon`. Then install the add-on yourself, from step 5 on: the
+installer shows the exact paths. All steps by hand:
+
+**You need**
+
+- Windows 10 or 11, Blender 4.2 or newer (tested on 5.1, 5.2 and 5.3) and an up-to-date NVIDIA driver.
+- Memory (RAM): 32 GB to generate animations. **Rephrase Prompt** needs about 14 GB more, so 64 GB is comfortable.
+- About 25 GB of free disk space, plus about 7 GB for the C++ tools.
+
+**1. Install the tools.** Run these in PowerShell, then **open a new PowerShell window** so it finds them:
+
+```powershell
+winget install -e --id Git.Git
+```
+
+```powershell
+winget install -e --id astral-sh.uv
+```
+
+```powershell
+winget install -e --id Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+
+**2. Get this project.** Go to the folder where you want it, then:
+
+```powershell
+git clone https://github.com/tegarfolder/kimodo-addon.git
+```
+
+```powershell
+cd kimodo-addon
+```
+
+**3. Install the server** (downloads about 5 GB into `server\.venv`):
+
+```powershell
+& ".\server\setup_windows.bat"
+```
+
+It should end with `CUDA available: True` and `Setup done`.
+
+**4. Get the models** (about 17 GB). Choose one:
+
+- **Copy them (no login needed):** copy the whole `server\models` folder from a PC where Kimodo already works into
+  `server` here. Copy every file, also the small `.complete` file in `Kimodo-SOMA-RP-v1.2`.
+- **Download them:** request access to
+  [Meta-Llama-3-8B-Instruct](https://huggingface.co/meta-llama/Meta-Llama-3-8B-Instruct) and wait for the approval.
+  Then log in with a read token and download:
+
+  ```powershell
+  & ".\server\.venv\Scripts\hf.exe" auth login
+  ```
+
+  ```powershell
+  & ".\server\download_models.bat"
+  ```
+
+Check that all four lines say `ready`:
+
+```powershell
+& ".\server\.venv\Scripts\python.exe" ".\server\model_files.py" --check
+```
+
+**5. Install the add-on.** In Blender: *Edit → Preferences → Get Extensions → ▾ → Install from Disk…* → pick
+`dist\kimodo-0.8.0.zip`.
+
+**6. Connect them.** In the 3D Viewport press **N**, open the **Kimodo** tab and click **Set Up Start Server...**. Set
+**Start Server File** to `server\start_kimodo_server.bat` in the project folder. Then click **Start Server** and wait
+until the panel says *Connected*.
+
+**7. Try it.** Click **Spawn Kimodo Rig**, type a prompt and click **Generate Animation**.
+
+Do not copy `server\.venv` from another PC or move it to another folder: it contains fixed paths. If you did, delete
+`server\.venv` and run `setup_windows.bat` again. The models can be moved freely.
+
+| Problem | What to do |
+|---|---|
+| `uv not found` or `Git not found` | Open a new PowerShell window after step 1 |
+| `Visual Studio Build Tools with C++ not found` | Open *Visual Studio Installer → Modify* and tick *Desktop development with C++* |
+| `CUDA available: False` | Update the NVIDIA driver, restart the PC and run `setup_windows.bat` again |
+| `NO ACCESS to meta-llama/...` | Access is not approved yet, or you are logged in with another account |
+| `Model files are missing` | Run the check in step 4 to see which ones |
+| The server window closes or stops while loading | Usually too little free memory. Close big programs (After Effects, browsers) and start it again |
+
+### Use the server from another PC
+
+A PC without a strong graphics card can use the server of a PC that has one, on the same network. It needs only the
+add-on (step 5).
+
+1. On the PC with the graphics card, start the server with a password of your own, and allow Python on **private
+   networks** when Windows Firewall asks:
+
+   ```powershell
+   & ".\server\start_kimodo_server.bat" --host 0.0.0.0 --api-key "choose-a-password"
+   ```
+
+2. On the other PC, open the add-on preferences. Set **Server URL** to `http://<address of the first PC>:8765` (`ipconfig`
+   shows it as *IPv4 Address*) and **API Key** to the same password.
+3. Turn on *Preferences → System → Network → Allow Online Access*, then click ⟳ in the Kimodo panel.
+
+The connection is not encrypted. Use it only on a network you trust, and do not open the port to the internet.
 
 ## 1. Install the add-on
 
